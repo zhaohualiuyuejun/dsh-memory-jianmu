@@ -244,6 +244,8 @@ export async function apiClaims({ dataRoot, personaId, limit = 50, offset = 0, k
       updatedAt: c.updatedAt,
       model: c.model,
       runId: c.runId,
+      // D5.5 方案 A：工作区标记（旧 claim 没有 → null，交接卡会把它排除）
+      ws: c.ws ?? null,
       anchors: (c.derivedFrom || []).map((a) => ({
         chunkId: a.chunkId, session: a.session, seq: a.seq, t: a.t,
         quote: includeText ? a.quote : (a.quote ? `${String(a.quote).slice(0, 40)}…` : ''),
@@ -309,6 +311,7 @@ export async function apiClaim({ dataRoot, personaId, claimId, includeText = tru
       topicHint: c.topicHint,
       confidence: c.confidence,
       derivedFromHash: c.derivedFromHash,
+      ws: c.ws ?? null,
       supersedes: c.supersedes ?? null,
       supersededBy: c.supersededBy ?? null,
       conflictsWith: c.conflictsWith || [],

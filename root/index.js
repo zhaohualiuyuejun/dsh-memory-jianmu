@@ -11,8 +11,10 @@
  * 数据布局：<dataRoot>/identity.json + scopes/<personaId>/{chunks.jsonl,vectors_v<N>.f32,...}
  * ============================================================================
  */
-import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { readFileSync, openSync, closeSync, mkdirSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { resolve, dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { loadHostDeps } from './lib/hostdeps.mjs'
 import { loadIdentity } from './lib/identity.mjs'
 import { defaultDataRoot, PERSONA_UNASSIGNED } from './lib/paths.mjs'
@@ -28,7 +30,7 @@ import { runAutoSummaryAfterIngest } from './lib/auto-summary.mjs'
 import { previewHardClaim, applyHardClaim, rollbackHardClaimRoot } from './lib/hardclaim.mjs'
 import { toErrInfo } from './lib/errors.mjs'
 import { VERSION } from './lib/version.mjs'
-import { API_PREFIX, checkWriteRequest, readJsonBody, validateSettingsPatch, publicSettings, testEmbedding } from './lib/httpapi.mjs'
+import { API_PREFIX, checkWriteRequest, readJsonBody, validateSettingsPatch, publicSettings, testEmbedding, missingVectorSummary, reembedAdvice } from './lib/httpapi.mjs'
 
 const hostDeps = await loadHostDeps()
 const z = hostDeps.z
@@ -459,6 +461,7 @@ export function apply(ctx, config) {
       '会话摄取默认在设置里关闭（ingestEnabled=false）；需要时显式传 force=true。',
       '注意：**带向量的自动摄取已经内置在插件里**（设置 → 根藏 → 自动摄取；默认每小时 :07，插件内定时、不弹控制台）。',
       '本骨架**不做嵌入**：新块会进 missingVectors，status 会报警（已存下但检索不可见）。',
+      '**导完会给 reembed 提示**：到根藏页面点「补向量」，或调 POST /api/memory-store/reembed（对该人格全部块重嵌，按量计费）。',
       '首次导入用本工具（from=sessions，会写一次完整快照）；之后自动摄取按小时增量。',
       '已有向量的 scope 会被**拒绝**（EMBEDDING_REQUIRED），以免文本-only 追加破坏向量对齐；要带向量请等自动摄取，或用 tools/ingest-hourly.mjs（先嵌后写，且要求 scope 已存在）。',
     ].join('\n'),
@@ -518,7 +521,7 @@ export function apply(ctx, config) {
         }
       }
       const identity = store.identity
-      return ingestSessions({
+      const result = await ingestSessions({
         dataRoot: store.dataRoot,
         identity,
         days: Number(args.days) || cfg.ingestDays,
@@ -528,6 +531,16 @@ export function apply(ctx, config) {
         dryRun: Boolean(args.dryRun),
         limit: args.limit ? Number(args.limit) : null,
       })
+      // P0-2（D6）：会话摄取是文本-only，导完当场告诉用户「补向量」怎么做（不再只躺在 missingVectors 里）
+      if (result?.ok && !result.dryRun) {
+        const advice = reembedAdvice({
+          written: Number(result.written) || 0,
+          personas: Object.keys(result.byPersona || {}),
+          dataRoot: store.dataRoot,
+        })
+        if (advice) result.reembed = advice
+      }
+      return result
     },
   })
 
@@ -572,7 +585,7 @@ export function apply(ctx, config) {
     name: 'jianmu_store_rebuild',
     description: [
       '根藏·重建：从 chunks.jsonl（唯一真源）重建 index_meta。**0 次嵌入**，不扣费。',
-      '向量缺失时只恢复文本索引，并在结果里提示需要显式 reembed（本骨架没有 reembed 入口）。',
+      '向量缺失时只恢复文本索引，并在结果里提示需要显式 reembed（走 POST /api/memory-store/reembed，或根藏页面「补向量」）。',
     ].join('\n'),
     parameters: {
       personaId: { type: 'string', description: '要重建的人格 scope' },
@@ -734,6 +747,47 @@ export function apply(ctx, config) {
     return { ok: true, model: rows[0].model, dim: rows[0].dim, scopes: rows, mixed: models.length > 1, models }
   }
 
+  // ── P0-2（1.1 D6）：缺向量提示 + 一键重嵌 ────────────────────────────────
+  const reembedInfo = async (root) => {
+    let all
+    try { all = await statusAll(root, {}) } catch (e) { return { ok: false, code: 'STATUS_FAILED', message: String(e?.message || e) } }
+    const summary = missingVectorSummary(all)
+    let embed = { ok: false, source: null, apiBase: null }
+    try { const e = loadEmbeddingConfig(liveCfg()); embed = { ok: Boolean(e.ok), source: e.source || null, apiBase: e.apiBase || null } } catch { /* 未配置 */ }
+    return {
+      ...summary,
+      embeddingConfigured: Boolean(embed.ok),
+      embeddingSource: embed.source,
+      canStart: Boolean(summary.totalMissing > 0 && embed.ok),
+      note: summary.totalMissing
+        ? '「补向量」= 对该人格全部块重嵌（tools/repair-vectors.mjs --mode full --apply）；后台跑，日志在 _logs/'
+        : null,
+    }
+  }
+
+  const startReembed = (root, personaId) => {
+    const PKG = dirname(fileURLToPath(import.meta.url))
+    const logDir = join(PKG, '_logs')
+    try { mkdirSync(logDir, { recursive: true }) } catch { /* 已存在 */ }
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
+    const logFile = join(logDir, `reembed-${personaId}-${stamp}.log`)
+    const script = join(PKG, 'tools', 'repair-vectors.mjs')
+    const fd = openSync(logFile, 'a')
+    let embed = null
+    try { embed = loadEmbeddingConfig(liveCfg()) } catch { embed = null }
+    const env = { ...process.env }
+    if (embed?.ok && embed.apiKey) {
+      env.JIANMU_EMBED_API_KEY = embed.apiKey
+      if (embed.apiBase) env.JIANMU_EMBED_API_BASE = embed.apiBase
+    }
+    const child = spawn(process.execPath, [script, '--data-root', root, '--mode', 'full', '--apply', '--persona', personaId, '--json'], {
+      detached: true, stdio: ['ignore', fd, fd], env, windowsHide: true,
+    })
+    child.unref()
+    closeSync(fd)
+    return { started: true, pid: child.pid ?? null, logFile }
+  }
+
   const handleStoreApi = async (req, res) => {
     try {
       const url = new URL(req.url || '/', 'http://127.0.0.1')
@@ -792,6 +846,30 @@ export function apply(ctx, config) {
           return sendJson(res, 200, { ...r, scopes: target.scopes, mixedModels: target.mixed, models: target.models })
         }
 
+        // P0-2：一键重嵌（后台 detached；先返回已经启动 + 日志路径，不阻塞请求）
+        if (sub === '/reembed') {
+          const root = dataRoot()
+          const info = await reembedInfo(root)
+          if (!info.ok) return sendJson(res, 500, info)
+          if (!info.totalMissing) {
+            return sendJson(res, 200, { ok: true, started: false, code: 'NOTHING_TO_REEMBED', message: '没有缺向量的块，不用补', ...info })
+          }
+          if (!info.embeddingConfigured) {
+            return sendJson(res, 400, {
+              ok: false, code: 'EMBEDDING_NOT_CONFIGURED',
+              error: { code: 'EMBEDDING_NOT_CONFIGURED', message: '没有可用的嵌入密钥：先在设置里填写，或让寻枝配置里存在 apiKey' },
+              missing: info.totalMissing,
+            })
+          }
+          const pid = String(body.personaId || 'all').trim() || 'all'
+          const allowed = new Set(['all', ...info.personas.map((p) => p.personaId)])
+          if (!allowed.has(pid)) {
+            return sendJson(res, 400, { ok: false, code: 'BAD_PERSONA', error: { code: 'BAD_PERSONA', message: `不认识的人格：${pid}（可用：${[...allowed].join('、')}）` } })
+          }
+          const r = startReembed(root, pid)
+          return sendJson(res, 202, { ok: true, ...r, personaId: pid, missing: info.totalMissing, personas: info.personas })
+        }
+
         return sendJson(res, 404, { ok: false, code: 'NOT_FOUND', error: { code: 'NOT_FOUND', message: `未知写端点：${sub}` } })
       }
 
@@ -810,6 +888,7 @@ export function apply(ctx, config) {
         return sendJson(res, 200, all)
       }
       if (sub === '/settings') return sendJson(res, 200, settingsInfo())
+      if (sub === '/reembed') return sendJson(res, 200, await reembedInfo(dataRoot()))
       if (sub === '/healthz') return sendJson(res, 200, { ok: true, version: VERSION, dataRoot: dataRoot() })
       return sendJson(res, 404, { ok: false, code: 'NOT_FOUND', error: { code: 'NOT_FOUND', message: `未知只读端点：${sub}` } })
     } catch (e) {

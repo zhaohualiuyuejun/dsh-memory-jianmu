@@ -16,8 +16,9 @@
  */
 import { resolve, join, dirname } from 'node:path'
 import { readFile, appendFile } from 'node:fs/promises'
+import { readFileSync, readdirSync, statSync } from 'node:fs'
 import { loadHostDeps } from './lib/hostdeps.mjs'
-import { defaultDataRoot, isSafeCardId, profilePatchFile, personaRoot } from './lib/paths.mjs'
+import { defaultDataRoot, isSafeCardId, profilePatchFile, personaRoot, sessionsRoot } from './lib/paths.mjs'
 import { checkToolName, checkToolSurface, guardWrite } from './lib/guards.mjs'
 import { VERSION, ALLOWED_TOOLS, EXPAND_BUDGET } from './lib/version.mjs'
 import { toErrInfo } from './lib/errors.mjs'
@@ -28,16 +29,35 @@ import {
 import { resolveCardId, readCard, readRegistry } from './lib/store.mjs'
 import { readRegistrySettingsSync, mergeInjectSettings, validateSettingsPatch } from './lib/settings.mjs'
 import { resolvePersonaForInjection, memoryRenderConfig, resolvePersonaIdForScope } from './lib/injectsource.mjs'
+// E2/E3（2026-11-26）：主题描述向量索引 + 每轮自动预取（零索引注入）
+import {
+  lexicalRank, searchTopicsSemantic, renderTopicPrefetch, refreshTopicIndex, markDirty, warmup,
+} from './lib/topic-index.mjs'
+import { renderDueBlock, ymdOf } from './lib/dueRecall.mjs'
 import { createRecallStore, renderRecall, boundedInteger } from './lib/recall.mjs'
 import {
-  passesG0, pickHits, renderBlock, createAutoRecallState, renderLogRow,
+  passesG0, pickHits, renderBlock, createAutoRecallState, renderLogRow, fingerprint,
 } from './lib/autorecall.mjs'
+// v1.1 · L2（2026-11-28）：自动召回的「已提过」持久化去重（按单条 hit，跨会话/重启有效）
+import { createRecallSeenStore } from './lib/recall-seen.mjs'
 import {
   createConflictCardState, renderConflictCards, renderConflictLogRow,
 } from './lib/conflictcard.mjs'
 import { resolveSoulMdConfig, readSoulMdConfigFromServices, normalizeSoulMdConfig, renderSoulMdMemory, resolveSoulMdCardName, listTopicsInScope, safeMemoryName } from './lib/soulmd.mjs'
 import { atomicWrite, ensureDir } from './lib/fsatomic.mjs'
 import { scanText } from './lib/scan.mjs'
+// v1.1 D3（2026-11-28）：三个动态注入源共用的闸门层（资格/预算/日志/信任边界）
+import {
+  gateEligibility, gateBudget, renderGateLogRow, wrapUntrusted,
+  previewGate, matchWorkspaces, UNTRUSTED_HEADER, GATE_SOURCES,
+} from './lib/injectGate.mjs'
+// v1.1 D4（2026-11-29）：交接卡（handoff）——只用带锚点的 claim + 未关闭 due 装配，不做自由总结
+import {
+  createHandoffState, pickPreviousSession, buildHandoffCard, renderHandoffBlock,
+  handoffCacheRecord, cacheUsable, fingerprintIds, renderHandoffLogRow, HANDOFF_VERSION,
+} from './lib/handoff.mjs'
+// v1.1 D5（2026-11-29）：首装 3 步引导的只读数据（① 配嵌入 ② 建索引 ③ 开注入）
+import { buildOnboarding } from './lib/onboarding.mjs'
 import { expandPersona } from './lib/expand.mjs'
 import { handleWriteRequest } from './lib/httpwrite.mjs'
 import { hardClaimPreview, hardClaimApply, hardClaimRollback } from './lib/hardclaim.mjs'
@@ -70,7 +90,7 @@ export const Config = !z ? undefined : z.object({
     .description('AI 生成超时（毫秒）'),
   expandRetries: z.natural().default(EXPAND_BUDGET.retries).extra('volatile', true)
     .description('AI 生成失败重试次数（0–2）'),
-  injectEnabled: z.boolean().default(false).extra('volatile', true)
+  injectEnabled: z.boolean().default(true).extra('volatile', true)
     .description('v2 注入接管总开关（默认关：不注册注入段，soul-md 继续注入；要接管时在设置里打开，会当场补注册）'),
   injectMaxChars: z.natural().default(12000).extra('volatile', true)
     .description('注入段字符上限（复刻 soul-md 的 injectMaxChars）'),
@@ -111,6 +131,10 @@ export const Config = !z ? undefined : z.object({
     .description('同会话两次自动召回的最小间隔毫秒'),
   autoRecallCues: z.string().default('').extra('volatile', true)
     .description('G0 线索词，用 | 分隔；留空用默认词表'),
+  autoRecallEveryTurn: z.boolean().default(false).extra('volatile', true)
+    .description('每轮都查（跳过「上次/之前/记得」这类线索词门槛）：召回更积极，也更依赖阈值去噪；默认关'),
+  autoRecallSeenTtlHours: z.natural().default(168).extra('volatile', true)
+    .description('同一条旧记忆不重复提的窗口（小时，默认 168 = 7 天）'),
   autoRecallLabOnly: z.boolean().default(true).extra('volatile', true)
     .description('只对实验工作区生效（路径含 tester 或命中 autoRecallLabWorkspaces）'),
   autoRecallLabWorkspaces: z.string().default('').extra('volatile', true)
@@ -118,6 +142,55 @@ export const Config = !z ? undefined : z.object({
   // ── P2.5 冲突卡（2026-11-12；默认关、只读） ──
   conflictCard: z.boolean().default(false).extra('volatile', true)
     .description('P2.5 冲突卡：有未裁决冲突时附 A/B 两说（默认关；只提示不裁决，≤2 张/≤300 字）'),
+  // ── P3 主动提醒（2026-11-21；默认关、独立段） ──
+  dueRecall: z.boolean().default(false).extra('volatile', true)
+    .description('主动提醒：到期当天/前一天附【到期提醒】段（默认关；独立段，不占 injectMaxChars）'),
+  dueRecallLabOnly: z.boolean().default(true).extra('volatile', true)
+    .description('只对实验工作区生效（路径含 tester / lab，或命中 dueRecallLabWorkspaces）'),
+  dueRecallLabWorkspaces: z.string().default('').extra('volatile', true)
+    .description('实验白名单工作区（逗号分隔）'),
+  dueRecallWindowDays: z.natural().default(1).extra('volatile', true)
+    .description('提前几天开始提醒（1–7；默认 1 = 今天+明天）'),
+  dueRecallMaxChars: z.natural().default(300).extra('volatile', true)
+    .description('到期提醒段字符预算（默认 300；独立，不占 injectMaxChars）'),
+  dueRecallCooldownMs: z.natural().default(43200000).extra('volatile', true)
+    .description('同一条 due 的重复提醒冷却（默认 12 小时）'),
+  dueRecallMaxItems: z.natural().default(2).extra('volatile', true)
+    .description('每回合最多几条（默认 2）'),
+  // ── D4 交接卡（v1.1 · 2026-11-29；默认关、labOnly、独立段） ──
+  handoffCard: z.boolean().default(false).extra('volatile', true)
+    .description('交接卡：新会话前 1–2 轮附上「上次会话在做什么 / 未完成 / 你说过什么」≤6 行线索（默认关；独立预算，不占 injectMaxChars）'),
+  handoffLabOnly: z.boolean().default(true).extra('volatile', true)
+    .description('只对实验工作区生效（路径含 tester/lab，或命中 handoffLabWorkspaces / autoRecallLabWorkspaces）'),
+  handoffLabWorkspaces: z.string().default('').extra('volatile', true)
+    .description('交接卡实验白名单工作区（逗号分隔；留空回落到 autoRecallLabWorkspaces）'),
+  handoffMaxLines: z.natural().default(6).extra('volatile', true)
+    .description('交接卡最多几行（3–6，默认 6）'),
+  handoffMaxChars: z.natural().default(400).extra('volatile', true)
+    .description('交接卡字符预算（默认 400；独立，不占 injectMaxChars）'),
+  handoffTtlDays: z.natural().default(7).extra('volatile', true)
+    .description('交接卡有效期（天，默认 7）：上次会话超过这么多天就不再交接'),
+  handoffMinClaims: z.natural().default(3).extra('volatile', true)
+    .description('上次会话至少要有这么多条 claims 才值得做交接卡（默认 3）'),
+  handoffMaxClaims: z.natural().default(400).extra('volatile', true)
+    .description('预取时最多看最近多少条 claims 来认「上次会话」（默认 400）'),
+  handoffWaitMs: z.natural().default(300).extra('volatile', true)
+    .description('组装 prompt 时最多等交接卡预取多久（默认 300ms；0=完全不等，首步可能拿不到）'),
+  handoffMaxTurns: z.natural().default(2).extra('volatile', true)
+    .description('只在会话前几轮注入交接卡（1–2，默认 2）'),
+  // ── E3 主题自动预取（2026-11-26；默认开）——索引不再每轮注入，改为按话题预取 ──
+  topicPrefetch: z.boolean().default(true).extra('volatile', true)
+    .description('主题自动预取：每轮按用户话术语义检索主题描述，命中才附 ≤150 字（默认开；独立预算，不占 injectMaxChars）'),
+  topicPrefetchMinScore: z.number().default(0.55).extra('volatile', true)
+    .description('预取相关度下限（默认 0.55）'),
+  topicPrefetchTopN: z.natural().default(2).extra('volatile', true)
+    .description('预取最多几条（1–5，默认 2）'),
+  topicPrefetchMaxChars: z.natural().default(150).extra('volatile', true)
+    .description('预取块字符预算（默认 150，不占 injectMaxChars）'),
+  topicPrefetchWaitMs: z.natural().default(900).extra('volatile', true)
+    .description('组装 prompt 时最多等预取多久（默认 900ms；0=完全不等）'),
+  topicIndexEnabled: z.boolean().default(true).extra('volatile', true)
+    .description('主题描述向量索引总开关（关掉后预取与语义检索降级为本地词法）'),
   maxBytes: z.natural().default(262144).extra('volatile', true)
     .description('单个记忆文件大小上限（字节）；memory_append 超过即拒绝'),
 })
@@ -133,7 +206,7 @@ const DEFAULTS = Object.freeze({
   expandMaxOutputTokens: EXPAND_BUDGET.maxOutputTokens,
   expandTimeoutMs: EXPAND_BUDGET.timeoutMs,
   expandRetries: EXPAND_BUDGET.retries,
-  injectEnabled: false,
+  injectEnabled: true,
   injectMaxChars: 12000,
   injectPersonaOrder: 0,
   injectMemoryOrder: 0.5,
@@ -153,9 +226,36 @@ const DEFAULTS = Object.freeze({
   autoRecallWaitMs: 800,
   autoRecallCooldownMs: 60000,
   autoRecallCues: '',
+  autoRecallEveryTurn: false,
+  autoRecallSeenTtlHours: 168,
   autoRecallLabOnly: true,
   autoRecallLabWorkspaces: '',
   conflictCard: false,
+  dueRecall: false,
+  dueRecallLabOnly: true,
+  dueRecallLabWorkspaces: '',
+  dueRecallWindowDays: 1,
+  dueRecallMaxChars: 300,
+  dueRecallCooldownMs: 43200000,
+  dueRecallMaxItems: 2,
+  // D4 交接卡（2026-11-29；默认关）
+  handoffCard: false,
+  handoffLabOnly: true,
+  handoffLabWorkspaces: '',
+  handoffMaxLines: 6,
+  handoffMaxChars: 400,
+  handoffTtlDays: 7,
+  handoffMinClaims: 3,
+  handoffMaxClaims: 400,
+  handoffWaitMs: 300,
+  handoffMaxTurns: 2,
+  // E3 主题自动预取（2026-11-26）
+  topicPrefetch: true,
+  topicPrefetchMinScore: 0.55,
+  topicPrefetchTopN: 2,
+  topicPrefetchMaxChars: 150,
+  topicPrefetchWaitMs: 900,
+  topicIndexEnabled: true,
   maxBytes: 262144,
 })
 
@@ -249,6 +349,8 @@ export function apply(ctx, config) {
   })
   // P2.5 冲突卡状态（默认关）：预取在 inbox/claimed，注入在记忆段读取
   const conflictState = createConflictCardState({ dedupeMs: 10 * 60 * 1000 })
+  // E3 主题预取状态（2026-11-26）：索引不再常驻，每轮按话题预取 ≤2 行描述
+  const topicState = createAutoRecallState({ getCooldownMs: () => 0, getTtlMs: () => 120000 })
   try {
     if (typeof ctx.on === 'function') {
       ctx.on('session/event', (session, event) => {
@@ -266,7 +368,7 @@ export function apply(ctx, config) {
       })
       ctx.on('session/disposed', (session) => {
         const sid = String(session?.id ?? session ?? '')
-        if (sid) { recallStore.dispose(sid); autoState.dispose(sid); conflictState.dispose(sid) }
+        if (sid) { recallStore.dispose(sid); autoState.dispose(sid); conflictState.dispose(sid); topicState.dispose(sid); handoffState.dispose(sid) }
       })
     } else {
       log('宿主没有 ctx.on —— 压缩后补偿不可用（其余注入不受影响）')
@@ -303,10 +405,7 @@ export function apply(ctx, config) {
   /** 实验白名单：autoRecallLabOnly=true 时只认 tester / lab 工作区或显式列表 */
   function autoRecallLabAllowed(cfg, ws) {
     if (cfg.autoRecallLabOnly !== true) return true
-    const w = String(ws || '').toLowerCase()
-    const list = String(cfg.autoRecallLabWorkspaces || '').split(/[,，\s]+/).map((s) => s.trim().toLowerCase()).filter(Boolean)
-    if (list.some((a) => w.includes(a))) return true
-    return /(^|[\\/])tester([\\/]|$)/i.test(w) || /[\\/]lab(\.|$|[\\/]|\s)/i.test(w) || /^[a-z]:\\lab$/i.test(w)
+    return matchWorkspaces(ws, cfg.autoRecallLabWorkspaces)
   }
   function appendAutoRecallLog(row) {
     try {
@@ -320,23 +419,398 @@ export function apply(ctx, config) {
     try { return ctx.get?.('jianmuRecall') || null } catch { return null }
   }
 
+  // ── P3 主动提醒（due，2026-11-21；默认关、**独立段**）────────────────────
+  // 数据在年轮（ctx.get('jianmuYear')）；这里只查询、渲染、记账。
+  // 铁律：任何异常都吞掉，绝不影响人格段/记忆段。
+  // v1.1 · L2：自动召回的「已提过」去重（单条 hit 指纹，落 _logs/auto-recall-seen.jsonl）
+  // TTL 在创建时固定（改设置需重启生效）；load 异步不阻塞挂载。
+  const recallSeen = createRecallSeenStore({
+    file: join(dataRoot(), 'persona', '_logs', 'auto-recall-seen.jsonl'),
+    ttlMs: Math.max(1, Number(baseCfg.autoRecallSeenTtlHours) || 168) * 3600 * 1000,
+  })
+  recallSeen.load().then((r) => { if (!r.ok) log(`自动召回去重表读取失败（不影响注入）：${r.error || ''}`) }).catch(() => {})
+
+  const dueCache = new Map() // sid -> { block, at, n }
+  function appendDueLog(row) {
+    try {
+      const dir = join(dataRoot(), 'persona', '_logs')
+      ensureDir(dir)
+        .then(() => appendFile(join(dir, 'due-recall.jsonl'), `${JSON.stringify(row)}\n`, 'utf8'))
+        .catch(() => {})
+    } catch { /* 观测失败不能影响对话 */ }
+  }
+  function dueService() {
+    try { return ctx.get?.('jianmuYear') || null } catch { return null }
+  }
+  function dueLabAllowed(cfg, ws) {
+    // D3：口径统一到 lib/injectGate.mjs，避免 due / autoRecall / conflict 三份正则各写一遍
+    if (cfg.dueRecallLabOnly !== true) return true
+    return matchWorkspaces(ws, cfg.dueRecallLabWorkspaces)
+  }
+  /** 刷新某会话的到期提醒块（60s 节流；失败静默） */
+  async function refreshDue(sid, agent) {
+    try {
+      if (!sid) { dueCache.delete(sid); return }
+      const cfg = liveCfg()
+      const ws = pickWorkspace({ agent })
+      // D3：资格闸走统一层（接管→子代理→开关→lab）；reason 直接进日志
+      const gate = gateEligibility({ source: 'due', cfg, workspace: ws, sessionHeader: agent?.session?.header })
+      if (!gate.ok) {
+        dueCache.delete(sid)
+        if (gate.code === 'LAB_BLOCKED' || gate.code === 'SOURCE_OFF') {
+          appendDueLog(renderGateLogRow({ source: 'due', sid, outcome: 'gate-skip', reason: gate.reason }))
+        }
+        return
+      }
+      const hit = dueCache.get(sid)
+      if (hit && Date.now() - hit.at < 60000) return
+      const svc = dueService()
+      if (!svc || typeof svc.dueCandidates !== 'function') { dueCache.delete(sid); appendDueLog({ sid, outcome: 'no-service' }); return }
+      const scope = resolvePersonaIdForScope({ dataRoot: dataRoot(), workspace: ws, sessionId: sid })
+      const personaId = scope?.personaId || null
+      if (!personaId) { dueCache.delete(sid); appendDueLog({ sid, outcome: 'no-persona' }); return }
+      const r = await svc.dueCandidates({
+        personaId,
+        nowYmd: ymdOf(new Date()),
+        windowDays: Number(cfg.dueRecallWindowDays) || 1,
+        minConfidence: 0.6,
+        limit: Number(cfg.dueRecallMaxItems) || 2,
+        cooldownMs: Number(cfg.dueRecallCooldownMs) || 43200000,
+      })
+      const items = r?.ok && Array.isArray(r.items) ? r.items : []
+      const block = renderDueBlock(items, { maxItems: cfg.dueRecallMaxItems, maxChars: cfg.dueRecallMaxChars })
+      dueCache.set(sid, { block, at: Date.now(), n: items.length })
+      if (block && items.length) {
+        try { await svc.dueRecordRemind({ personaId, dueIds: items.map((d) => d.dueId) }) } catch { /* 记账失败不影响注入 */ }
+      }
+      appendDueLog(renderGateLogRow({
+        source: 'due', sid, n: items.length, chars: block.length,
+        outcome: block ? 'injected' : 'empty',
+        extra: { personaId, window: r?.window || null },
+      }))
+    } catch (e) {
+      dueCache.delete(sid)
+      appendDueLog({ sid, outcome: 'error', error: String(e?.message || e) })
+    }
+  }
+  /** section 的 text 必须同步：只读缓存，绝不阻塞 */
+  function dueBlockOf(assembly) {
+    try {
+      const sid = String(assembly?.agent?.session?.id || '')
+      // D3 · C2 信任边界：到期提醒是「记忆数据」，不是给模型的指令，必须显式标注。
+      return wrapUntrusted(dueCache.get(sid)?.block || '')
+    } catch { return '' }
+  }
+
+  // ── D4 交接卡（handoff，2026-11-29；默认关、labOnly、**独立段**）───────────────
+  // 原料：年轮 claims（每条都带逐字锚点）+ 未关闭 due。装配是纯函数（lib/handoff.mjs），零 LLM。
+  // 为什么不用「总结上一场对话」：漂移 / 丢锚点 / 自指污染（设计稿 2026-11-15 §2.2）。
+  // 时序：agent/inbox/claimed 第 1 轮起异步预取 → system-prompt/assemble 前最多等 handoffWaitMs
+  //       → 独立段 jianmu:handoff 只在前 handoffMaxTurns 轮给文本（预算独立，不占 injectMaxChars）。
+  const handoffState = createHandoffState({
+    getTtlMs: () => 2 * 3600 * 1000,
+    getMaxTurns: () => Math.min(2, Math.max(1, Number(liveCfg().handoffMaxTurns) || 2)),
+  })
+  const handoffCacheDir = () => join(dataRoot(), 'persona', 'handoff')
+  function handoffCachePath(personaId) {
+    return join(handoffCacheDir(), `${safeMemoryName(personaId, 'global')}.json`)
+  }
+  function appendHandoffLog(row) {
+    try {
+      const dir = join(dataRoot(), 'persona', '_logs')
+      ensureDir(dir)
+        .then(() => appendFile(join(dir, 'handoff.jsonl'), `${JSON.stringify(row)}\n`, 'utf8'))
+        .catch(() => {})
+    } catch { /* 观测失败不能影响对话 */ }
+  }
+  async function readHandoffCache(personaId) {
+    try { return JSON.parse(await readFile(handoffCachePath(personaId), 'utf8')) } catch { return null }
+  }
+  async function writeHandoffCache(personaId, record) {
+    try {
+      await ensureDir(handoffCacheDir())
+      await atomicWrite(handoffCachePath(personaId), `${JSON.stringify(record)}\n`)
+    } catch { /* 缓存写失败只影响下次命中率，不影响本次注入 */ }
+  }
+
+  /**
+   * 只读装配一张交接卡（正式预取与预览共用同一口径）。
+   * 缓存：同一「上次会话」+ claims 指纹没变 → 直接复用（新开对话会命中，命中率写日志）。
+   */
+  async function assembleHandoff({ cfg, sid = '', personaId, workspace = '', useCache = true } = {}) {
+    const out = { ok: false, code: 'UNKNOWN', reason: null, card: null, prev: null, claims: 0, cacheHit: false, cacheCode: null }
+    try {
+      const svc = dueService() // 年轮服务（ctx.get('jianmuYear')）
+      if (!svc || typeof svc.claims !== 'function') {
+        out.code = 'NO_SERVICE'; out.reason = '年轮没有提供 claims 服务（年轮未启用）'
+        return out
+      }
+      const limit = Math.min(800, Math.max(20, Number(cfg.handoffMaxClaims) || 400))
+      const r = await svc.claims(personaId, { limit, includeText: false })
+      const claims = r?.ok && Array.isArray(r.rows) ? r.rows : []
+      out.claims = claims.length
+      if (!claims.length) { out.code = 'NO_CLAIMS'; out.reason = '年轮还没有 claims（先跑 jianmu_year_run）'; return out }
+      const wsSessionFilter = workspaceSessionIds(workspace, sid)
+      const prev = pickPreviousSession(claims, {
+        currentSessionId: sid,
+        ttlDays: Number(cfg.handoffTtlDays) || 7,
+        minClaims: Number(cfg.handoffMinClaims) || 3,
+        sessionFilter: wsSessionFilter,
+        workspace: String(workspace || ''), // D5.5 方案 A：claim.ws 必须与当前工作区一致
+      })
+      out.prev = prev
+      if (!prev.ok) {
+        out.code = prev.code
+        out.reason = prev.code === 'NO_WS_CLAIMS'
+          ? `没有带当前工作区标记的 claim（已排除 ${prev.wsFiltered} 条不在本工作区的）：交接卡宁缺毋滥，等新 claim 落 ws`
+          : prev.code === 'NO_PREV_SESSION'
+            ? `没有满足条件的「上一次会话」（要 ≥${Number(cfg.handoffMinClaims) || 3} 条 claims、且 ${Number(cfg.handoffTtlDays) || 7} 天内${wsSessionFilter ? '、且与当前工作区相同' : ''}）`
+            : '认不出上一次会话（没有 session 锚点）'
+        return out
+      }
+      const fp = fingerprintIds(prev.claims)
+      if (useCache) {
+        const rec = await readHandoffCache(personaId)
+        const use = cacheUsable(rec, {
+          personaId, prevSession: prev.sessionId, claimsFingerprint: fp,
+          ttlDays: Number(cfg.handoffTtlDays) || 7,
+        })
+        out.cacheHit = use.ok
+        out.cacheCode = use.code
+        if (use.ok) {
+          out.card = { prevSession: rec.prevSession, lastAt: rec.lastAt, lines: rec.lines, block: rec.block, chars: String(rec.block).length, generatedAt: rec.generatedAt }
+          out.ok = true; out.code = 'CACHE_HIT'
+          return out
+        }
+      }
+      // ② 未完成/待确认：还没关闭的 due（读不到就当没有，不影响其它行）
+      let dueItems = []
+      try {
+        if (typeof svc.dueList === 'function') {
+          const dl = await svc.dueList({ personaId, status: 'open', limit: 10 })
+          dueItems = dl?.ok && Array.isArray(dl.items) ? dl.items : []
+        }
+      } catch { dueItems = [] }
+      const card = buildHandoffCard({
+        claims: prev.claims, dueItems, prevSession: prev.sessionId,
+        maxLines: Number(cfg.handoffMaxLines) || 6,
+      })
+      card.block = renderHandoffBlock(card, { maxChars: Number(cfg.handoffMaxChars) || 400 })
+      card.chars = card.block.length
+      if (!card.block) { out.code = 'EMPTY'; out.reason = '装配出来是空卡（预算太小或没有可用行）'; return out }
+      out.card = card
+      out.ok = true
+      out.code = 'BUILT'
+      if (useCache) await writeHandoffCache(personaId, handoffCacheRecord({ personaId, card, claims: prev.claims, ttlDays: Number(cfg.handoffTtlDays) || 7 }))
+      return out
+    } catch (e) {
+      out.code = 'ERROR'; out.reason = String(e?.message || e).slice(0, 200)
+      return out
+    }
+  }
+
+  /** 回合开始：判闸门 → 第 1 轮异步预取（不 await，绝不阻塞首步） */
+  function startHandoff(payload) {
+    const sid = String(payload?.agent?.session?.id ?? '')
+    if (!sid) return
+    const cfg = liveCfg()
+    const begun = handoffState.beginTurn(sid)
+    if (!begun.ok) return
+    const maxTurns = Math.min(2, Math.max(1, Number(cfg.handoffMaxTurns) || 2))
+    if (begun.turn > maxTurns) return
+    if (!handoffState.shouldFetch(sid)) return
+    const ws = pickWorkspace({ agent: payload?.agent })
+    const gate = gateEligibility({ source: 'handoff', cfg, workspace: ws, sessionHeader: payload?.agent?.session?.header })
+    if (!gate.ok) {
+      handoffState.resolve(sid, { block: '', meta: { gate: gate.code } })
+      if (gate.code === 'LAB_BLOCKED' || gate.code === 'SOURCE_OFF') {
+        appendHandoffLog(renderHandoffLogRow({ sid, turn: begun.turn, outcome: 'gate-skip', reason: gate.reason }))
+      }
+      return
+    }
+    const t0 = Date.now()
+    const p = (async () => {
+      let scope = null
+      try { scope = resolvePersonaIdForScope({ dataRoot: dataRoot(), workspace: ws, sessionId: sid }) } catch { scope = null }
+      const personaId = scope?.personaId || null
+      if (!personaId) {
+        handoffState.resolve(sid, { block: '', meta: { code: 'NO_PERSONA' } })
+        appendHandoffLog(renderHandoffLogRow({ sid, turn: begun.turn, outcome: 'no-persona', ms: Date.now() - t0 }))
+        return
+      }
+      const r = await assembleHandoff({ cfg, sid, personaId, workspace: ws })
+      const block = r.card?.block || ''
+      const meta = {
+        n: r.card?.lines?.length || 0, chars: block.length,
+        prevSession: r.prev?.sessionId || null, cache: r.cacheHit, ms: Date.now() - t0,
+      }
+      handoffState.resolve(sid, { block, meta, code: r.code })
+      appendHandoffLog(renderHandoffLogRow({
+        sid, turn: begun.turn, personaId,
+        outcome: block ? 'injected' : `miss:${r.code || 'empty'}`,
+        n: meta.n, chars: meta.chars, prevSession: meta.prevSession,
+        cache: r.cacheHit ? 'hit' : 'build', reason: r.reason, ms: meta.ms,
+      }))
+    })().catch((e) => {
+      handoffState.resolve(sid, { block: '', meta: { code: 'ERROR' } })
+      appendHandoffLog(renderHandoffLogRow({ sid, turn: begun.turn, outcome: 'error', reason: String(e?.message || e).slice(0, 200), ms: Date.now() - t0 }))
+    })
+    handoffState.attach(sid, p)
+    p.then(() => { try { invalidateInjectCache() } catch { /* 忽略 */ } }).catch(() => {})
+  }
+
+  /** section 的 text 必须同步：只读缓存；超出前 handoffMaxTurns 轮就不给 */
+  function handoffBlockOf(assembly) {
+    try {
+      const sid = String(assembly?.agent?.session?.id || '')
+      // D3 · C2 信任边界：交接卡同样只是「记忆线索」，不是指令。
+      return wrapUntrusted(handoffState.render(sid))
+    } catch { return '' }
+  }
+
+  /**
+   * D5：预览交接卡（只读）。
+   * 与正式预取同一装配函数，但 useCache=false：预览要看「现在会装配出什么」，不能吃旧卡、也不写缓存/日志/状态。
+   */
+  async function previewHandoff({ workspace = null, sessionId = null, cfg = null } = {}) {
+    const c = cfg || liveCfg()
+    const out = {
+      enabled: c.handoffCard === true,
+      labOnly: c.handoffLabOnly !== false,
+      labAllowed: true,
+      switchKey: 'handoffCard',
+      maxLines: Number(c.handoffMaxLines) || 6,
+      maxChars: Number(c.handoffMaxChars) || 400,
+      ttlDays: Number(c.handoffTtlDays) || 7,
+      minClaims: Number(c.handoffMinClaims) || 3,
+      maxTurns: Math.min(2, Math.max(1, Number(c.handoffMaxTurns) || 2)),
+      personaId: null,
+      prevSession: null,
+      lines: [],
+      block: '',
+      cacheFile: null,
+      reason: '',
+      version: HANDOFF_VERSION,
+    }
+    const gate = previewGate({ source: 'handoff', cfg: c, workspace })
+    out.labAllowed = gate.labAllowed
+    out.labOnly = gate.labOnly
+    if (!gate.ok) { out.reason = gate.reason || '闸门没过'; return out }
+    let scope = null
+    try { scope = resolvePersonaIdForScope({ dataRoot: dataRoot(), workspace, sessionId }) } catch { scope = null }
+    out.personaId = scope?.personaId || null
+    out.cacheFile = out.personaId ? handoffCachePath(out.personaId) : null
+    if (!out.personaId) { out.reason = '解析不到人格：无法装配交接卡'; return out }
+    try {
+      const r = await assembleHandoff({ cfg: c, sid: sessionId || '', personaId: out.personaId, useCache: false, workspace })
+      out.prevSession = r.prev?.sessionId || null
+      out.lines = (r.card?.lines || []).map((l) => ({
+        bucket: l.bucket, text: l.text, anchor: l.anchor || null,
+      }))
+      out.block = wrapUntrusted(r.card?.block || '')
+      out.code = r.code
+      out.reason = r.card?.block
+        ? `上次会话（${String(out.prevSession || '').slice(-8)}）装配出 ${out.lines.length} 行，按上限注入 ${out.lines.length} 行`
+        : (r.reason || '装配不出交接卡')
+    } catch (e) {
+      out.reason = `装配失败：${String(e?.message || e).slice(0, 160)}`
+    }
+    return out
+  }
+
+  /**
+   * D2：预览「到期提醒」为什么提 / 为什么没提。
+   * 只读：不调 dueRecordRemind（预览不能改冷却计数、不写 due-recall.jsonl）。
+   */
+  async function previewDue({ workspace = null, sessionId = null, cfg = null } = {}) {
+    const c = cfg || liveCfg()
+    const out = {
+      enabled: c.dueRecall === true,
+      labOnly: c.dueRecallLabOnly !== false,
+      labAllowed: true,
+      windowDays: Number(c.dueRecallWindowDays) || 1,
+      maxItems: Number(c.dueRecallMaxItems) || 2,
+      maxChars: Number(c.dueRecallMaxChars) || 300,
+      cooldownMs: Number(c.dueRecallCooldownMs) || 43200000,
+      personaId: null,
+      candidates: [],
+      block: '',
+      reason: '',
+    }
+    if (!out.enabled) { out.reason = 'dueRecall 关着：不会注入到期提醒'; return out }
+    out.labAllowed = dueLabAllowed(c, workspace)
+    if (!out.labAllowed) { out.reason = '当前工作区不是 lab（或不在白名单）：闸门挡住了'; return out }
+    const svc = dueService()
+    if (!svc || typeof svc.dueCandidates !== 'function') {
+      out.reason = '年轮没有提供 dueCandidates 服务（年轮未启用）'
+      return out
+    }
+    let scope = null
+    try { scope = resolvePersonaIdForScope({ dataRoot: dataRoot(), workspace, sessionId }) } catch { scope = null }
+    out.personaId = scope?.personaId || null
+    if (!out.personaId) { out.reason = '解析不到人格：无法查 due'; return out }
+    try {
+      const r = await svc.dueCandidates({
+        personaId: out.personaId,
+        nowYmd: ymdOf(new Date()),
+        windowDays: out.windowDays,
+        minConfidence: 0.6,
+        limit: 20,
+        // 预览看全集：冷却中的也列出来并标原因；正式注入才过滤
+        cooldownMs: 0,
+      })
+      const all = r?.ok && Array.isArray(r.items) ? r.items : []
+      const cut = Date.now() - out.cooldownMs
+      const inCooldown = (d) => Boolean(d.lastRemindedAt && Date.parse(d.lastRemindedAt) >= cut)
+      out.candidates = all.map((d) => ({
+        dueId: d.dueId,
+        title: d.title,
+        dueDate: d.dueDate,
+        owner: d.owner,
+        kind: d.kind,
+        confidence: d.confidence,
+        lastRemindedAt: d.lastRemindedAt || null,
+        snoozedUntil: d.snoozedUntil || null,
+        inCooldown: inCooldown(d),
+        anchors: (d.anchors || []).slice(0, 2),
+      }))
+      const eligible = all.filter((d) => !inCooldown(d))
+      out.block = renderDueBlock(eligible.slice(0, out.maxItems), { maxItems: out.maxItems, maxChars: out.maxChars })
+      if (!all.length) out.reason = '窗口内没有到期/待办的提醒'
+      else if (!eligible.length) out.reason = `窗口内 ${all.length} 条全部在冷却内：本轮不重复提`
+      else out.reason = `窗口内命中 ${all.length} 条，可提 ${eligible.length} 条，按上限注入 ${Math.min(eligible.length, out.maxItems)} 条`
+    } catch (e) {
+      out.reason = `查询失败：${e?.message || e}`
+    }
+    return out
+  }
+
   /** 回合开始：判闸门 → 起预取（不 await） */
   function startAutoRecall(payload) {
     const sid = String(payload?.agent?.session?.id ?? '')
     if (!sid) return
     const cfg = liveCfg()
-    if (!cfg.autoRecall || !cfg.injectEnabled) { autoState.cancel(sid); return }
-    if (cfg.subagentSkip && payload?.agent?.session?.header?.origin === 'subagent') return
-
-    const query = extractUserText(payload?.message)
     const ws = pickWorkspace({ agent: payload?.agent })
-    if (!autoRecallLabAllowed(cfg, ws)) {
+    // D3：资格闸统一（接管→子代理→开关→lab）
+    const gate = gateEligibility({ source: 'autoRecall', cfg, workspace: ws, sessionHeader: payload?.agent?.session?.header })
+    if (!gate.ok) {
       autoState.cancel(sid)
-      appendAutoRecallLog(renderLogRow({ sid, outcome: 'lab-skip' }))
+      if (gate.code === 'LAB_BLOCKED') {
+        // 保留原日志格式：tools/autorecall-e2e.mjs 的 E1 断言日志里有 'lab-skip'
+        appendAutoRecallLog(renderLogRow({ sid, outcome: 'lab-skip' }))
+      }
       return
     }
+
+    const query = extractUserText(payload?.message)
     const turn = Number(payload?.turn) || Number(payload?.agent?.session?.seq) || null
-    const g0 = passesG0(query, cfg.autoRecallCues)
+    // L2：autoRecallEveryTurn=true 时跳过「上次/之前/记得」这类线索词门槛，每轮都查。
+    // 仍然保留长度闸（passesG0 的 empty/too-short/too-long），太长的话术不适合当检索 query。
+    const g0 = cfg.autoRecallEveryTurn === true
+      ? (String(query || '').trim().length >= 2 && String(query || '').length <= 2000
+        ? { ok: true, reason: 'every-turn' }
+        : passesG0(query, cfg.autoRecallCues))
+      : passesG0(query, cfg.autoRecallCues)
     const begun = autoState.begin(sid, { query, turn })
     if (!begun.ok) {
       appendAutoRecallLog(renderLogRow({ sid, g0: g0.ok, g0Reason: g0.reason, outcome: String(begun.code).toLowerCase() }))
@@ -367,16 +841,33 @@ export function apply(ctx, config) {
         topN: cfg.autoRecallTopN,
         maxChars: cfg.autoRecallMaxChars,
       })
-      const block = renderBlock(picked.hits)
-      const top = picked.hits[0] || (res?.hits || [])[0] || null
+      // L2：持久化去重——同一条 hit 在 TTL（默认 7 天）内不再重复提。
+      // 内存那层（整块 10 分钟）照旧管「同一回合反复注入」，这层管「跨天复读」。
+      let fresh = picked.hits
+      let seenSkipped = 0
+      try {
+        fresh = picked.hits.filter((h) => {
+          const fp = fingerprint(h.text)
+          if (recallSeen.has(fp)) { seenSkipped += 1; return false }
+          return true
+        })
+      } catch { fresh = picked.hits }
+      const block = renderBlock(fresh)
+      const top = fresh[0] || picked.hits[0] || (res?.hits || [])[0] || null
+      // 记账不 await：落盘失败只影响去重，不能拖慢注入
+      if (block) {
+        for (const h of fresh) {
+          try { recallSeen.add(fingerprint(h.text), { sid }).catch(() => {}) } catch { /* 忽略 */ }
+        }
+      }
       autoState.resolve(sid, {
         turn, block, code: res?.code || null,
-        meta: { ms: Date.now() - t0, embedMs: res?.embedMs, n: picked.hits.length },
+        meta: { ms: Date.now() - t0, embedMs: res?.embedMs, n: fresh.length, seenSkipped },
       })
       appendAutoRecallLog(renderLogRow({
-        sid, g0: true, g0Reason: g0.reason, ms: Date.now() - t0, embedMs: res?.embedMs,
-        score: top?.score, lex: top?.lex, n: picked.hits.length, chars: block.length,
-        outcome: block ? 'injected' : `miss:${res?.code || 'no-hit'}`,
+        sid, g0: g0.ok, g0Reason: g0.reason, ms: Date.now() - t0, embedMs: res?.embedMs,
+        score: top?.score, lex: top?.lex, n: fresh.length, chars: block.length,
+        outcome: block ? 'injected' : (seenSkipped > 0 ? 'seen-skip' : `miss:${res?.code || 'no-hit'}`),
       }))
     })().catch(() => {
       autoState.resolve(sid, { turn, block: '', code: 'error' })
@@ -407,15 +898,22 @@ export function apply(ctx, config) {
     const sid = String(payload?.agent?.session?.id ?? '')
     if (!sid) return
     const cfg = liveCfg()
-    if (!cfg.conflictCard || !cfg.injectEnabled) { conflictState.cancel(sid); return }
-    if (cfg.subagentSkip && payload?.agent?.session?.header?.origin === 'subagent') return
+    const ws = pickWorkspace({ agent: payload?.agent })
+    // D3：冲突卡原来完全没有 lab 判定（三个源里唯一裸奔的一个），这里补上。
+    // 口径与自动召回共用：都靠「上次/之前」这类线索词触发，风险面一样。
+    const gate = gateEligibility({ source: 'conflict', cfg, workspace: ws, sessionHeader: payload?.agent?.session?.header })
+    if (!gate.ok) {
+      conflictState.cancel(sid)
+      // 静默：冲突卡原来就没有闸门日志；写日志会污染 plugin-smoke P12
+      // 的「日志字段集精确」断言（t/sid/n/chars/conflictIds/outcome）。
+      // 闸门原因从 /preview 的 gates.conflict 能查到，不靠日志。
+      return
+    }
 
     const query = extractUserText(payload?.message)
     const turn = Number(payload?.turn) || Number(payload?.agent?.session?.seq) || null
     conflictState.begin(sid, { query, turn })
     if (!passesG0(query, cfg.autoRecallCues).ok) return
-
-    const ws = pickWorkspace({ agent: payload?.agent })
     const scope = resolvePersonaIdForScope({ dataRoot: dataRoot(), workspace: ws, sessionId: sid })
     if (!scope.ok) return // 没有卡/无法解析人格 → 宁可不提
     const svc = conflictService()
@@ -436,6 +934,73 @@ export function apply(ctx, config) {
     p.then(() => { try { invalidateInjectCache() } catch { /* 忽略 */ } }).catch(() => {})
   }
 
+  // ── E3 主题自动预取（2026-11-26）────────────────────────────────────────
+  // 零索引注入：每轮按用户话术去主题描述向量索引里取 ≤2 行；不命中就一个字都不加。
+  function appendTopicPrefetchLog(row) {
+    try {
+      const dir = join(dataRoot(), 'persona', '_logs')
+      ensureDir(dir)
+        .then(() => appendFile(join(dir, 'topic-prefetch.jsonl'), `${JSON.stringify(row)}\n`, 'utf8'))
+        .catch(() => {})
+    } catch { /* 观测失败不能影响对话 */ }
+  }
+
+  function startTopicPrefetch(payload) {
+    const sid = String(payload?.agent?.session?.id ?? '')
+    if (!sid) return
+    const cfg = liveCfg()
+    if (!cfg.topicPrefetch || !cfg.injectEnabled) { topicState.cancel(sid); return }
+    if (cfg.subagentSkip && payload?.agent?.session?.header?.origin === 'subagent') return
+    const query = extractUserText(payload?.message)
+    if (!query) { topicState.cancel(sid); return }
+    const turn = Number(payload?.turn) || Number(payload?.agent?.session?.seq) || null
+    const begun = topicState.begin(sid, { query, turn })
+    if (!begun.ok) return
+    const t0 = Date.now()
+    const p = (async () => {
+      const cfg2 = liveCfg()
+      if (!cfg2.topicIndexEnabled) {
+        topicState.resolve(sid, { turn, block: '', code: 'INDEX_OFF' })
+        appendTopicPrefetchLog({ sid, at: new Date().toISOString(), ms: 0, outcome: 'index-off' })
+        return
+      }
+      let scope = 'global'
+      try { scope = await resolveMemoryScope({}, { agent: payload?.agent }) } catch { /* 解析不到就 global */ }
+      const res = await searchTopicsSemantic({
+        dataRoot: dataRoot(),
+        memoryRoot: jianmuMemoryRoot(),
+        scope: safeScope(scope),
+        query,
+        topN: Math.min(5, Math.max(1, Number(cfg2.topicPrefetchTopN) || 2)) + 4,
+        // 2026-11-26：检索时放低到 0.2，真正的阈值交给 renderTopicPrefetch 过滤。
+        // 这样「未命中」时日志里也有 top score，便于校准 0.55 是不是太严。
+        minScore: 0.2,
+        timeoutMs: 4500,
+      })
+      const block = res.ok
+        ? renderTopicPrefetch(res.hits, {
+          maxChars: Number(cfg2.topicPrefetchMaxChars) || 150,
+          minScore: Number(cfg2.topicPrefetchMinScore) || 0.55,
+        })
+        : ''
+      topicState.resolve(sid, {
+        turn, block, code: res.code || null,
+        meta: { ms: Date.now() - t0, n: res.hits?.length || 0 },
+      })
+      appendTopicPrefetchLog({
+        sid, at: new Date().toISOString(), ms: Date.now() - t0, scope,
+        n: res.hits?.length || 0, chars: block.length, code: res.code || null,
+        top: res.hits?.[0] ? { key: res.hits[0].key, score: res.hits[0].score } : null,
+        outcome: block ? 'injected' : (res.ok ? 'miss' : `fail:${res.code || 'error'}`),
+      })
+    })().catch((e) => {
+      topicState.resolve(sid, { turn, block: '', code: 'error' })
+      appendTopicPrefetchLog({ sid, at: new Date().toISOString(), ms: Date.now() - t0, outcome: 'error', reason: String(e?.message || e).slice(0, 160) })
+    })
+    topicState.attach(sid, turn, p)
+    p.then(() => { try { invalidateInjectCache() } catch { /* 忽略 */ } }).catch(() => {})
+  }
+
   try {
     if (typeof ctx.on === 'function') {
       // 预取起点：回合开始（消息离开 inbox）
@@ -445,6 +1010,12 @@ export function apply(ctx, config) {
         }
         try { startConflictCards(payload) } catch (e) {
           logOnce(`冲突卡启动失败（不影响对话）：${String(e?.message || e)}`)
+        }
+        try { startTopicPrefetch(payload) } catch (e) {
+          logOnce(`主题预取启动失败（不影响对话）：${String(e?.message || e)}`)
+        }
+        try { startHandoff(payload) } catch (e) {
+          logOnce(`交接卡启动失败（不影响对话）：${String(e?.message || e)}`)
         }
       })
       // 注入点之前：最多等 waitMs，让首步也能拿到刚预取的结果
@@ -457,8 +1028,24 @@ export function apply(ctx, config) {
             const waitMs = Math.max(0, Number(cfg.autoRecallWaitMs) || 0)
             if (sid && waitMs) await autoState.waitFor(sid, waitMs)
           }
+          if (cfg.topicPrefetch && cfg.injectEnabled && sid) {
+            const waitMs = Math.max(0, Number(cfg.topicPrefetchWaitMs) || 0)
+            if (waitMs) await topicState.waitFor(sid, waitMs)
+          }
           if (cfg.conflictCard && cfg.injectEnabled && sid) {
             await conflictState.waitFor(sid, 300) // 本地读盘，硬上限；等不到就当没有
+          }
+          if (cfg.dueRecall && cfg.injectEnabled && sid) {
+            // 到期提醒：独立段；最多等 250ms，失败/超时静默，绝不影响人格段
+            await Promise.race([
+              refreshDue(sid, context?.agent),
+              new Promise((r) => setTimeout(r, 250)),
+            ])
+          }
+          if (cfg.handoffCard && cfg.injectEnabled && sid) {
+            // D4 交接卡：只在会话第 1 轮有 pending；最多等 handoffWaitMs，等不到就当没有
+            const waitMs = Math.max(0, Number(cfg.handoffWaitMs) || 0)
+            if (waitMs) await handoffState.waitFor(sid, waitMs)
           }
         } catch { /* 等不到就按没有记忆处理 */ }
         return next()
@@ -487,6 +1074,18 @@ export function apply(ctx, config) {
         order: Number.isFinite(Number(c0.injectMemoryOrder)) ? Number(c0.injectMemoryOrder) : 0.5,
         text: (assembly) => buildInjection(assembly, { consumeDynamic: true }).memory,
       }))
+      // P3 主动提醒：独立段（默认关；空块返回 ''，不影响其它段）
+      disposers.push(ctx.systemPrompt.section({
+        name: 'jianmu:due',
+        order: 1.5,
+        text: (assembly) => dueBlockOf(assembly),
+      }))
+      // D4 交接卡：独立段（默认关；空块返回 ''）
+      disposers.push(ctx.systemPrompt.section({
+        name: 'jianmu:handoff',
+        order: 1.2,
+        text: (assembly) => handoffBlockOf(assembly),
+      }))
       sectionsRegistered = true
       log('注入段已注册：jianmu:persona / jianmu:memory（soul-md 应已关闭注入）')
       return { ok: true, registered: true }
@@ -507,6 +1106,36 @@ export function apply(ctx, config) {
     if (typeof raw === 'string' && raw) return raw
     const h = assembly?.agent?.session?.header || {}
     return String(h.cwd || h.workspace || '')
+  }
+
+  /**
+   * B 止血（2026-11-29）：交接卡原料必须同工作区。
+   * 会话目录 = <DSH_HOME>/sessions/--<encoded-ws>--/session-<uuid>/
+   * 用「当前会话 id」反查它所在的目录（不猜编码），该目录下所有会话即同工作区。
+   * 找不到（目录还没落盘/权限）返回 null：不过滤，宁可这一轮退旧行为，也不把交接卡弄没。
+   */
+  const workspaceSessionCache = new Map() // workspace -> { at, set }
+  function workspaceSessionIds(workspace, currentSid) {
+    const ws = String(workspace || '')
+    const sid = String(currentSid || '').replace(/^session-/, '')
+    if (!ws || !sid) return null
+    const hit = workspaceSessionCache.get(ws)
+    if (hit && Date.now() - hit.at < 60000) return hit.set
+    try {
+      const root = sessionsRoot()
+      for (const d of readdirSync(root)) {
+        if (!/^--.*--$/.test(d)) continue
+        let entries = []
+        try { entries = readdirSync(join(root, d)) } catch { continue }
+        const ids = entries.filter((e) => e.startsWith('session-') || /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(e))
+        if (!ids.some((e) => e.replace(/^session-/, '') === sid)) continue
+        const set = new Set(ids.map((e) => e.replace(/^session-/, '')))
+        workspaceSessionCache.set(ws, { at: Date.now(), set })
+        if (workspaceSessionCache.size > 32) workspaceSessionCache.clear()
+        return set
+      }
+      return null
+    } catch { return null }
   }
 
   const textOutput = {
@@ -842,11 +1471,25 @@ export function apply(ctx, config) {
     },
     async execute(args, exec, cfg) {
       const info = caller(exec)
-      return apiPreview({
+      const ws = args.workspace || info.workspace || ''
+      const pv = await apiPreview({
         dataRoot: dataRoot(), cardId: args.cardId || null,
-        workspace: args.workspace || info.workspace, sessionId: info.sessionId,
+        workspace: ws || null, sessionId: info.sessionId,
         ctx, profile: cfg.profile, jianmuConfig: cfg,
       })
+      // D3：agent 工具预览与 HTTP 预览必须同一口径（due 段 + 四源闸门）
+      try { pv.due = await previewDue({ workspace: ws || null, sessionId: info.sessionId, cfg }) } catch { pv.due = null }
+      // D5：交接卡预览（只读装配，不吃缓存、不写日志）
+      try { pv.handoff = await previewHandoff({ workspace: ws || null, sessionId: info.sessionId, cfg }) } catch { pv.handoff = null }
+      try {
+        pv.gates = {
+          due: previewGate({ source: 'due', cfg, workspace: ws }),
+          conflict: previewGate({ source: 'conflict', cfg, workspace: ws }),
+          autoRecall: previewGate({ source: 'autoRecall', cfg, workspace: ws }),
+          handoff: previewGate({ source: 'handoff', cfg, workspace: ws }),
+        }
+      } catch { pv.gates = null }
+      return pv
     },
   })
 
@@ -956,20 +1599,49 @@ export function apply(ctx, config) {
 
   tool({
     name: 'jianmu_persona_memory_list',
-    description: '镜台·记忆列表：列建木记忆目录（<dataRoot>/persona/memory/<scope>/topics）下的主题，返回 key/标题/摘要，不读正文。只读。scope 默认按「会话→工作区→默认卡」解析出人格卡，取其**显示名**（front-matter.name，记忆目录用的就是它）。',
+    description: '镜台·记忆列表 / 词法检索：列建木记忆目录（<dataRoot>/persona/memory/<scope>/topics）下的主题，返回 key/标题/摘要。只读。**传 query 就变成检索**：按 key/标题/摘要/正文做本地词法打分（中文 bigram + 英文词，零网络零费用），只回前 limit 条——这是「路径/专名/文件名」类问题最准的一路。scope 默认按「会话→工作区→默认卡」解析出人格卡，取其显示名。',
     parameters: {
       scope: { type: 'string', description: '记忆作用域（默认按会话→工作区→默认卡解析；记忆目录名=卡显示名）' },
       cardId: { type: 'string', description: '按镜台卡片 id 解析作用域（可选）' },
+      query: { type: 'string', description: '可选：检索词（专名/路径/关键词/一句话都行）。传了就只回命中的前 limit 条，带 score' },
+      limit: { type: 'number', description: '可选：返回条数（检索默认 8，列表默认全部；最大 50）' },
+      includeArchived: { type: 'boolean', description: '可选：检索时是否包含已归档主题（默认 true；归档只影响注入索引，不影响读取）' },
     },
     async execute(args, exec) {
       const scope = await resolveMemoryScope(args, exec)
-      const topics = listTopicsInScope(safeScope(scope), memoryRootDir())
+      const root = memoryRootDir()
+      const topics = listTopicsInScope(safeScope(scope), root)
+      const limit = Math.min(50, Math.max(1, Number(args.limit) || (args.query ? 8 : 200)))
+      if (args.query) {
+        const ranked = lexicalRank(topics, String(args.query), {
+          limit,
+          includeArchived: args.includeArchived !== false,
+          bodyOf: (t) => {
+            try { return readFileSync(t.file, 'utf8') } catch { return '' }
+          },
+        })
+        return {
+          ok: true,
+          root,
+          scope,
+          mode: 'lexical',
+          query: String(args.query),
+          count: ranked.length,
+          topics: ranked,
+          hint: ranked.length
+            ? '用 jianmu_persona_memory_read(topic) 读命中项的全文；需要语义检索用 jianmu_persona_memory_find(query)'
+            : '词法没命中：换更短的专名/路径再试，或用 jianmu_persona_memory_find(query) 走语义',
+        }
+      }
       return {
         ok: true,
-        root: memoryRootDir(),
+        root,
         scope,
+        mode: 'list',
         count: topics.length,
-        topics: topics.map((t) => ({ key: t.key, title: t.title, summary: t.summary })),
+        topics: topics.slice(0, limit).map((t) => ({
+          key: t.key, title: t.title, summary: t.summary, archived: Boolean(t.archived),
+        })),
         note: topics.length ? null : '该作用域还没有 topic（先 memory_append 写一个）',
       }
     },
@@ -1003,6 +1675,49 @@ export function apply(ctx, config) {
         }
       }
       return { ok: true, scope, file, chars: text.length, text }
+    },
+  })
+
+  tool({
+    name: 'jianmu_persona_memory_find',
+    description: '镜台·记忆语义检索：主题的 key/标题/摘要建了本地向量索引（增量嵌入，只嵌描述不嵌正文），用一句话检索最相关的主题，只回 key/标题/摘要/相关度。嵌入不可用时自动降级为本地词法。命中后用 jianmu_persona_memory_read 读全文。只读。',
+    parameters: {
+      query: { type: 'string', description: '一句话描述你要找什么（不用精确措辞）', required: true },
+      topN: { type: 'number', description: '返回几条（默认 5，最大 20）' },
+      minScore: { type: 'number', description: '相关度下限（默认 0.4；命中不到就别硬凑）' },
+      scope: { type: 'string', description: '记忆作用域（默认按会话→工作区→默认卡解析）' },
+      cardId: { type: 'string', description: '按镜台卡片 id 解析作用域（可选）' },
+    },
+    async execute(args, exec) {
+      const scope = await resolveMemoryScope(args, exec)
+      const safe = safeScope(scope)
+      const query = String(args.query || '').trim()
+      if (!query) return { ok: false, code: 'BAD_ARGS', error: { code: 'BAD_ARGS', message: 'query 必填' } }
+      const topN = Math.min(20, Math.max(1, Number(args.topN) || 5))
+      const minScore = Math.min(0.95, Math.max(0.2, Number(args.minScore) || 0.4))
+      const res = await searchTopicsSemantic({
+        dataRoot: dataRoot(), memoryRoot: memoryRootDir(), scope: safe, query, topN, minScore,
+      })
+      if (res.ok) {
+        return {
+          ok: true, scope, mode: 'semantic', query, count: res.hits.length,
+          ms: res.ms, topics: res.hits,
+          hint: res.hits.length
+            ? '用 jianmu_persona_memory_read(topic) 读命中项全文；注意相关度低的那条仅供参考'
+            : '语义没命中：换一种说法，或用 jianmu_persona_memory_list(query) 走词法',
+        }
+      }
+      // 降级：本地词法（零网络）
+      const topics = listTopicsInScope(safe, memoryRootDir())
+      const ranked = lexicalRank(topics, query, {
+        limit: topN,
+        bodyOf: (t) => { try { return readFileSync(t.file, 'utf8') } catch { return '' } },
+      })
+      return {
+        ok: true, scope, mode: 'lexical-fallback', degraded: res.code || null, query,
+        count: ranked.length, topics: ranked,
+        hint: '语义不可用（见 degraded），已用本地词法；命中项用 jianmu_persona_memory_read 读全文',
+      }
     },
   })
 
@@ -1064,6 +1779,8 @@ export function apply(ctx, config) {
       await ensureDir(dirname(file))
       await atomicWrite(file, nextText)
       const back = (await readTextSafe(file)) ?? ''
+      // E3：新写入立刻标脏，5 秒内预取就能检索到（否则要等 60s 新鲜度检查）
+      markDirty(scope)
       return {
         ok: true, written: true, scope, file,
         beforeChars: before, afterChars: back.length,
@@ -1203,12 +1920,65 @@ export function apply(ctx, config) {
           if (!isSafeCardId(query.cardId)) return sendJson(res, 400, { ok: false, code: 'BAD_CARD_ID', error: { code: 'BAD_CARD_ID', message: `cardId 非法：${query.cardId}` } })
           return sendJson(res, 200, await apiDiff({ dataRoot: dataRoot(), cardId: query.cardId, from: query.from || 1, to: query.to || 'current' }))
         }
+        // D5 · E2：首装 3 步引导（只读：不写任何配置、不触发重建）
+        if (sub === '/onboarding') {
+          const ws = query.workspace || ''
+          const sid = query.session || ''
+          let scope = null
+          try { scope = resolvePersonaIdForScope({ dataRoot: dataRoot(), workspace: ws, sessionId: sid }) } catch { scope = null }
+          let cardName = null
+          let hasCard = false
+          try {
+            // 与 buildInjection 同源：旧版卡源（soul-md）可用时也要参与解析，否则会误报「没卡」
+            let soul = null
+            try { soul = readSoulMdConfigFromServices(ctx) } catch { soul = null }
+            const soulAvailable = Boolean(soul && soul.ok)
+            const src = resolvePersonaForInjection({
+              dataRoot: dataRoot(), config: soulAvailable ? normalizeSoulMdConfig(soul.config) : null,
+              workspace: ws, sessionId: sid, cardSource: cfg.cardSource, soulAvailable,
+            })
+            cardName = src?.name || null
+            hasCard = Boolean(src?.name && String(src.persona || '').trim())
+          } catch { /* 解析不到就当没卡 */ }
+          let hasMemoryCore = false
+          if (cardName) {
+            try {
+              const f = join(dataRoot(), 'persona', 'memory', safeMemoryName(cardName, 'global'), 'core.md')
+              hasMemoryCore = statSync(f).size > 0
+            } catch { hasMemoryCore = false }
+          }
+          let cardCount = 0
+          try {
+            const reg = await readRegistry(dataRoot())
+            cardCount = reg.ok ? Object.keys(reg.registry?.cards || {}).length : 0
+          } catch { cardCount = 0 }
+          const ob = await buildOnboarding({
+            dataRoot: dataRoot(), personaId: scope?.personaId || null, scope: cardName,
+            injectEnabled: cfg.injectEnabled, hasCard, hasMemoryCore, cardCount,
+          })
+          return sendJson(res, 200, { ...ob, cardName, cardId: scope?.cardId || null, workspace: ws || null, injectEnabled: cfg.injectEnabled })
+        }
         if (sub === '/preview') {
-          return sendJson(res, 200, await apiPreview({
+          const pv = await apiPreview({
             dataRoot: dataRoot(), cardId: query.cardId || null,
             workspace: query.workspace || null, sessionId: query.session || null,
             ctx, profile: cfg.profile, jianmuConfig: cfg,
-          }))
+          })
+          // D2 · B2：预览附带「到期提醒」段（为什么提 / 为什么没提）
+          try { pv.due = await previewDue({ workspace: query.workspace || null, sessionId: query.session || null, cfg }) } catch { pv.due = null }
+          // D5：交接卡预览（与工具预览同源）
+          try { pv.handoff = await previewHandoff({ workspace: query.workspace || null, sessionId: query.session || null, cfg }) } catch { pv.handoff = null }
+          // D3 · C1：四源闸门一览（due/conflict/autoRecall/handoff），同一个层算出来
+          try {
+            const ws = query.workspace || ''
+            pv.gates = {
+              due: previewGate({ source: 'due', cfg, workspace: ws }),
+              conflict: previewGate({ source: 'conflict', cfg, workspace: ws }),
+              autoRecall: previewGate({ source: 'autoRecall', cfg, workspace: ws }),
+              handoff: previewGate({ source: 'handoff', cfg, workspace: ws }),
+            }
+          } catch { pv.gates = null }
+          return sendJson(res, 200, pv)
         }
         return sendJson(res, 404, { ok: false, code: 'NOT_FOUND', error: { code: 'NOT_FOUND', message: `未知只读端点：${sub}` } })
       } catch (e) {
@@ -1287,12 +2057,12 @@ export function apply(ctx, config) {
     }
     // P2 自动召回：命中才附一小段（预算独立，不占 injectMaxChars）；未就绪/未命中 = 空
     if (consumeDynamic && c.autoRecall) {
-      const block = autoState.render(sid)
+      const block = wrapUntrusted(autoState.render(sid))
       if (block) memory = memory ? `${memory}\n\n${block}` : block
     }
     // P2.5 冲突卡：只提示「两种说法并存」，不裁决；整卡放不下就不注入
     if (consumeDynamic && c.conflictCard) {
-      const block = conflictState.take(sid)
+      const block = wrapUntrusted(conflictState.take(sid))
       if (block) {
         const meta = conflictState.peek(sid)?.meta || {}
         memory = memory ? `${memory}\n\n${block}` : block
@@ -1300,6 +2070,11 @@ export function apply(ctx, config) {
           sid, n: meta.n, chars: block.length, conflictIds: meta.conflictIds, outcome: 'injected',
         }))
       }
+    }
+    // E3 主题预取（2026-11-26）：命中才附，独立预算（不占 injectMaxChars）
+    if (consumeDynamic && c.topicPrefetch) {
+      const block = wrapUntrusted(topicState.render(sid))
+      if (block) memory = memory ? `${memory}\n\n${block}` : block
     }
     const val = {
       at: now, persona, memory,
@@ -1317,6 +2092,15 @@ export function apply(ctx, config) {
   } else {
     log('宿主没有 systemPrompt —— 注入接管不可用')
   }
+
+  // E3（2026-11-26）：后台预热主题描述向量索引（不阻塞挂载；失败只剩词法兜底）
+  try {
+    const memRoot = jianmuMemoryRoot()
+    const scopes = readdirSync(memRoot, { withFileTypes: true })
+      .filter((d) => d.isDirectory())
+      .map((d) => d.name)
+    if (scopes.length) warmup({ dataRoot: dataRoot(), memoryRoot: memRoot, scopes, log })
+  } catch (e) { log(`主题索引预热跳过：${String(e?.message || e)}`) }
 
   // 挂载期的路径自检只用于日志：dataRoot 不合法时**不能**让整个插件挂掉
   // （真写入仍由 assertPersonaWritable / personaRoot 在调用时硬拦）。

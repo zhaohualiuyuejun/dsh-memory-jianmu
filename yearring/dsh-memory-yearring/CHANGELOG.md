@@ -1,5 +1,49 @@
 # CHANGELOG
 
+## 0.5.3 — 2026-12-01
+
+**v1.1 · due 自动抽取 + 游标 + snooze 复活 + 提醒面板（施工 D1/D2/D5.5）**：
+- 新增 `lib/due-cursor.mjs`：全序游标 `(createdAt, claimId)` 读写 `<dataRoot>/year/<pid>/due/cursor.json`，原子写；**坏游标文件当不存在**（写日志告警），不因游标坏掉而不提醒；`due_run` 与自动抽取共用同一套 `selectClaims`，避免两套口径分叉。
+- `jianmu_year_due_run` 接游标（`useCursor` 默认 true）：只选**游标之后**的新 claims，成功后推进、失败不动；`order=oldest` 仍可全量回溯。修掉旧版 `slice(-limit)` 被当天技术流水挤占、重复跑重复花钱的问题。
+- 修 A3/A4（snooze 死代码）：`dueCandidates` 旧版固定 `status='open'`，`snoozed` 项被状态过滤掉 → snooze 后永久静默。现在 `open` 语义含 `snoozed`，再由 `snoozedUntil` 过滤，**到期真的复活**（不改状态、不重写文件）。
+- 自动抽取：`tickAuto` 每轮消化写完 claims 后，若 `autoDue` 开、未超 6h 节流、未超独立日 token 预算 → 触发一次抽取；独立并发闸 `dueState.running`，失败只写日志不动游标；元数据日志 `_logs/due-auto.jsonl`（personaId/claims/extracted/written/tokens/reason/游标前后）。
+- 新增设置（默认保守）：`autoDue`(false) / `autoDueMaxClaims`(300) / `autoDueThrottleMinutes`(360) / `autoDueDailyTokenBudget`(200000) / `autoDueMinClaims`(1)。
+- claim 新增可选 `ws`（D5.5 方案 A）：`validateClaim` 按锚点块的 `chunk.ws` **确定性推导**，LLM 自报不采信；跨区/查不到不写字段。`apiClaims`/`apiClaim` 白名单补输出 `ws`（漏这里下游永远拿不到）。
+- 提醒面板 UI（D2）：`DuePanel` 四筛选（待办/稍后/已完成/全部）+ 完成 / 取消 / 稍后 1 天 / 恢复 / 重开 + 原话锚点展开；后端 `GET /due`、`GET /due/stats`、`POST /due/state`。
+- 自测（2026-12-01 发版日实测）：`selftest 110/110`、`plugin-smoke 32/32`、`client-smoke 25/25`、`due-selftest 14/14`、`due-extract 6/6`、`due-cursor 12/12`、`due-date 31/31`、`hardclaim 21/21`。
+- 真机事实：alice 10,125 条 claims 里 86% 的 Map 原始顺序与 `createdAt` 排序不一致（旧 `slice(-limit)` 实为 claimId 顺序），87% 共享同一毫秒 `createdAt` → 游标必须用 `(createdAt, claimId)` 全序，tie-break 由 claimId 主导。
+
+## 0.5.2 — 2026-11-26
+
+**时区/基准时间修复（due 日期解析器）**：
+- 根因：年轮 claim 的 `anchor.t` 是**毫秒时间戳**，而 `parseDueDate` 只认 `YYYY-MM-DD` 字符串 → 真实 claims 抽出来的 due 日期全部 `bad-base` 被丢弃；另外 UTC 字符串（`...Z`）直接取字面日期，在北京时区 00:00–07:59 会差一天。
+- 修法：新增 `baseYmdOf`——数字按**本机时区**取日期；ISO 带 `±hh:mm` 按文中日期；`Z` 结尾转本机时区；纯日期原样。
+- 自测：`due-date --selftest` **31/31**（新增 3 条时区用例，期望值当场按本机时区算，跨时区可测）。
+- 说明：due 记录里的 `createdAt` 仍是 UTC ISO（`Z`）存储，这是标准做法；年轮 UI 的 `fmtTime` 用本地 getter，显示本来就是北京时间。
+
+## 0.5.1 — 2026-11-26
+
+`due_run` 选材与重复抽取修复（主动提醒 v1.1 预热）：
+- `jianmu_year_due_run` 新增 `order`（默认 **recent**）：以前 `slice(0, limit)` 从**最老** claims 开始，第一次跑只会抽到历史承诺、due 全是过期日，注入层永远看不到。现在默认最近 N 条（`oldest` 保留给回溯）。
+- `appendDue`：重复抽取不再把已处理的 due 复活——同 dueId 若已是 `done/canceled/snoozed/acknowledged`，直接跳过（返回 `skipped/skippedItems`），不写 `create` 行、不把 status 冲回 `open`。
+- 自测：`due-selftest` / `due-extract-selftest` / `due-date --selftest` 全绿（见发布须知）。
+
+## 0.5.0 — 2026-11-21
+
+新增「主动提醒（due）」存储层（v1.1 D3；只写 `year/<personaId>/due/`，**默认不注入**）：
+- **新数据子域** `year/<personaId>/due/due.jsonl`（append-only，latest-wins；状态变更也 append，不物理删）；
+- **5 个工具**（受年轮工具前缀约束，注册名 `jianmu_year_due_*`）：
+  - `jianmu_year_due_list`（只读）：按状态/到期日列记录；
+  - `jianmu_year_due_stats`（只读）：事件行/唯一记录/状态与 owner 分布/坏行；
+  - `jianmu_year_due_import`（写，默认 dryRun）：手工导入已抽好的 due；
+  - `jianmu_year_due_set_state`（写）：open / acknowledged / done / canceled / snoozed；
+  - `jianmu_year_due_run`（写，默认 dryRun）：从 claims 抽 due（confirm=true 才调模型）。
+- **`lib/due.mjs`**：`dueId = hash(归一标题 + 日级日期)`；`owner` 缺失**整条拒收**（设计稿 §15 fail-closed）；`dueCandidates` 预留注入层（到期窗口 + 冷却 + snooze）。
+- **`lib/due-date.mjs`**：确定性日期解析器（28 条自测），支持今天/明天/下周X/N天后/月底/农历/节前节后天；**不用 Node ICU 农历**（实测 2027 春节差一天，改固定表）。
+- **`lib/due-extract.mjs`**：due-v1 抽取器；LLM 只抽 dateText/quote，绝对日期交解析器，owner 从 `claim.speaker` 映射。
+- 自测：`tools/due-selftest.mjs` 12/12、`tools/due-extract-selftest.mjs` 5/5。
+- 2.2 原型（dev 集）：召回 44/44（已剔除 1 条标注矛盾坏题）、日期准确率 93.2%、对照相关误抽 0/43。**注入层（dueRecall）尚未做，默认不注入。**
+
 ## 0.4.5 — 2026-11-15
 
 修复：归档目录 archiveDir 读不到（1.0.2 里「配了也不生效」）：

@@ -80,7 +80,7 @@ const chunksFileText = chunks.map((c) => JSON.stringify(c)).join('\n') + '\n'
 const hashBefore = { chunks: hashOf(chunksFileText) }
 
 // ── 1. 守卫 ───────────────────────────────────────────────────────────────
-eq('工具面：7 个齐全', ALLOWED_TOOLS.length, 7)
+eq('工具面：12 个齐全（7 基础 + 5 due）', ALLOWED_TOOLS.length, 12)
 ok('工具面守卫：声明集通过', checkToolSurface([...ALLOWED_TOOLS]).ok)
 ok('工具名守卫：搜索词被拒', !checkToolName('jianmu_year_search').ok)
 ok('工具名守卫：前缀被拒', !checkToolName('other_x').ok)
@@ -131,6 +131,26 @@ const vInf = validateClaim(
   { personaId: PID, chunksById },
 )
 ok('校验：inference 自动加「推测：」', vInf.ok && vInf.claim.title.startsWith('推测：'))
+
+// ── 3c. ws（D5.5 方案 A，2026-11-30）：claim 落库带工作区 ──
+const wsChunk = {
+  id: hashOf('ws1'), kind: 'utterance', personaId: PID, session: 'session-C', messageId: 'mws1', seq: 11, part: 0,
+  role: 'assistant', sourceType: 'assistant', t: 5001,
+  text: '我建议先把根藏完整备份，再跑回填；这样出错也能回滚。', retention: 'active',
+  ws: 'C:\\work\\alice',
+}
+const chunksByIdWs = new Map([...chunksById, [wsChunk.id, wsChunk]])
+const vWs = validateClaim(
+  { kind: 'fact', epistemic: 'fact', title: '方案 A 落工作区', confidence: 0.5, quoteChunkId: wsChunk.id, quote: '先把根藏完整备份' },
+  { personaId: PID, chunksById: chunksByIdWs },
+)
+ok('ws：锚点块带工作区 → claim.ws 落库', vWs.ok && vWs.claim.ws === 'C:\\work\\alice', vWs.claim?.ws)
+
+const vWsMissing = validateClaim(goodRaw, { personaId: PID, chunksById })
+ok('ws：锚点块没有 ws → 不写字段（不留空串）', vWsMissing.ok && !('ws' in vWsMissing.claim), vWsMissing.claim)
+
+const vWsBogus = validateClaim({ ...goodRaw, ws: 'D:\\forged' }, { personaId: PID, chunksById })
+ok('ws：LLM 自报的 ws 不被采信（只认锚点块）', vWsBogus.ok && !('ws' in vWsBogus.claim), vWsBogus.claim)
 
 // ── 3b. speaker（P1.5）：谁说的 ──
 const aChunk = {

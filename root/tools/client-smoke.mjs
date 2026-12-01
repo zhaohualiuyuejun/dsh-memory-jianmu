@@ -101,10 +101,20 @@ await t('样式注入到 document.head（一条 <style>，带版本标记）', a
   assert.equal(env.head[0].getAttribute('data-jianmu-store'), pkg.version)
 })
 
-await t('client.js 不碰写记忆的接口（只 /settings 与 /test-embedding 两个 POST）', async () => {
+await t('client.js 不碰写记忆的接口（POST 只有 /settings /test-embedding /reembed）', async () => {
   const posts = [...source.matchAll(/postWrite\('([^']+)'/g)].map((m) => m[1])
-  assert.deepEqual([...new Set(posts)].sort(), ['/settings', '/test-embedding'])
-  assert.equal(/jianmu_store_(forget|revive|ingest)/.test(source), false, 'UI 里不该出现写记忆的工具调用')
+  assert.deepEqual([...new Set(posts)].sort(), ['/reembed', '/settings', '/test-embedding'])
+  // 只禁「真的调用」写记忆工具；空状态里的帮助文案允许提到工具名
+  assert.equal(/jianmu_store_(forget|revive|ingest)\s*\(/.test(source), false, 'UI 里不该出现写记忆的工具调用')
+})
+
+await t('缺向量提示 + 一键补向量（P0-2）：有提示条、按钮与二次确认，且只在 missing>0 时出现', async () => {
+  assert.ok(source.includes('function ReembedNotice'), '缺少 ReembedNotice 组件')
+  assert.ok(source.includes("useApi('/reembed'"), '提示条没有读 /reembed')
+  assert.ok(source.includes('Number(d.totalMissing) > 0'), '提示条没有按 totalMissing 过滤')
+  assert.ok(source.includes("postWrite('/reembed'"), '没有一键重嵌的写请求')
+  assert.ok(source.includes('嵌入密钥还没配'), '未配置嵌入时没有提示')
+  assert.ok(source.includes('确认重嵌'), '缺少二次确认文案')
 })
 
 const failed = results.filter((r) => !r.ok)

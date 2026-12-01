@@ -202,9 +202,9 @@ updatedAt: 1794040000000
 - 有效值来源链：`settings.get('soul-md')` → `settings.describe()` → loader entry config → `configEditor` → `cordis.patch.yml`（YAML 兜底）→ schema 默认值；整体标 `resolvedFrom`，失败层写入 `warnings`。
 - v1a：**写 → `READ_ONLY_V1A`**。
 
-## 3. 工具面（冻结）
+## 3. 工具面（20 件；v1a 起冻结，后续只追加）
 
-允许恰好十五件，全部 `jianmu_persona_*`：
+允许恰好 20 件，全部 `jianmu_persona_*`（v1a 冻结 15 件，后续按变更记录追加）：
 
 | 工具 | 作用 | 守卫 |
 |---|---|---|
@@ -223,11 +223,16 @@ updatedAt: 1794040000000
 | `jianmu_persona_expand` | **AI 生成人设（一句种子 → 整卡草稿；不保存）** | 显式调用 + 预算 + 扫描；失败不返回草稿 |
 | `jianmu_persona_preview` | 注入预览（渲染文本 + 字符/token + 截断原因） | 只读；不触发注入 |
 | `jianmu_persona_settings` | 注入设置读取（v1a）/ 写入（v2） | v1a 写→`READ_ONLY_V1A` |
+| `jianmu_persona_memory_list` | 列建木记忆主题（`query` = 本地词法检索） | 只读 |
+| `jianmu_persona_memory_read` | 读 topic 正文 / core | 只读；记「本会话查阅」 |
+| `jianmu_persona_memory_find` | 语义检索主题描述索引（不可用降级词法） | 只读；嵌入失败不阻塞 |
+| `jianmu_persona_memory_append` | 追加写 topic（core 禁写） | `confirm`；扫描红项；`maxBytes` |
+| `jianmu_persona_claim_hard` | `persona_unassigned` → 已声明人格（预览/应用/回滚） | 默认 dryRun；写需 `confirm` + generation |
 
 禁止：
 
 - ❌ 工具名含 `recall/search/query`（检索归寻枝）
-- ❌ 注册注入钩子 / pre-step / systemPrompt / 消息侧合成
+- ❌ 注册注入钩子 / pre-step / 消息侧合成（**v2 例外**：只允许 `jianmu:persona` / `jianmu:memory` 两个 systemPrompt 段，见 §7）
 - ❌ 写 `scopes/` / `process/` / `sessions/` / soul-md 目录 / profile 配置
 - ❌ 每轮调用模型（`expand` 只在用户显式调用时发生）
 - ❌ 自动保存 AI 结果 / 自动演化
@@ -305,3 +310,4 @@ updatedAt: 1794040000000
 | 2026-11-07 18:40 | 从施工计划 §3–§8 冻结为 v1a：补全局 generation、card manifest / zones / zoneHashes、导入映射、AI 生成草稿与扫描、只读 API 九端点、15 件工具面、12 条守卫 | 开工前定型，避免实现漂移 |
 | 2026-11-07 19:15 | **独立审查后补丁**：分区替换不全局压空行；写事务失败全量回滚（registry/manifest/`lastError` + 数据级回滚）；跨 persona 读写守卫；AI 预算改为 seed+现有卡合计；save 暴露 `author`（ai-expand）；latest-wins/快照字段；导入只存 soul-md 快照；profile 目录/保留 cardId/junction 真实路径闸门；identity 缺失降级；CRLF 归一；重试上限 1 | 独立审查 5 条 P1 + 高价值 P2 |
 | 2026-11-07 19:50 | **v1a.1**：`/api/persona` 增加 POST 写路由（create/save/delete/default/bind/rollback/expand）；CSRF 三闸（JSON content-type、`x-dsh-persona: 1`、Origin/Host 同源 + sec-fetch-site）；服务端强制 `confirm:true`；错误码→HTTP 状态映射；UI 接上写动作与 AI 草稿按钮（全文编辑 / 回滚 / 删除 / 默认 / 绑定 / AI 展开+撤销+受保护二次确认）。**数据模型、15 件工具面、12 条守卫、不接管注入均不变** | 交接书 §5；UI 从只读壳升级为可编辑 |
+| 2026-11-26 | **v1a.7（0.4.1）**：工具面 19 → 20（新增 `jianmu_persona_memory_find`）；`memoryIndexMode` 语义修正（off/recall 真正生效，以前三种模式输出相同）；新增主题描述向量索引（增量嵌入）+ 每轮自动预取（默认开、独立预算、命中才注 ≤150 字）；新增设置键 6 个 | 每轮注入 10,465 字里 7,599 是索引、90% 主题用不上（2026-11-26 实测） |

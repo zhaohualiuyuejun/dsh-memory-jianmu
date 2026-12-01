@@ -178,6 +178,15 @@ try {
   ok('记忆库（熏习）client.js 可读', false, String(e?.message || e))
 }
 
+// ── D2 · B1/B3：提醒面板 + 一键暂停 ─────────────────────────────────
+const srcText = code
+ok('D2 年轮含「提醒」面板（DuePanel）', srcText.includes('function DuePanel'))
+ok('D2 提醒可手工改状态（POST /due/state）', srcText.includes("postJson('/due/state'"))
+ok('D2 一键暂停自动消化/抽取（POST /settings）',
+  srcText.includes("postJson('/settings'") && srcText.includes('patch: { [key]: next }'))
+ok('D2 提醒面板区分 待办/稍后/已完成/全部',
+  ['待办', '稍后', '已完成', '全部'].every((x) => srcText.includes("'" + x + "'")))
+
 for (const [mark, name] of results) console.log(mark, name)
 console.log(`\n${results.length - failed}/${results.length} 通过${failed ? `，${failed} 失败` : ''}`)
 process.exit(failed ? 1 : 0)

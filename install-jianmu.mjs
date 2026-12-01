@@ -22,16 +22,14 @@ import { join, dirname, isAbsolute, resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { homedir, platform } from 'node:os'
-import { fileURLToPath } from 'node:url'
 
-// 用 fileURLToPath，避免解压到含中文/空格的目录时 URL 百分号编码导致路径找不到
-const HERE = dirname(fileURLToPath(import.meta.url))
+const HERE = dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'))
 const PACKS = [
   { name: 'dsh-semantic-recall', file: 'dsh-semantic-recall-0.4.7.tgz' },
-  { name: 'dsh-memory-store', file: 'dsh-memory-store-0.2.8.tgz' },
+  { name: 'dsh-memory-store', file: 'dsh-memory-store-0.2.9.tgz' },
   { name: 'dsh-memory-process', file: 'dsh-memory-process-0.2.7.tgz' },
-  { name: 'dsh-memory-yearring', file: 'dsh-memory-yearring-0.4.5.tgz' },
-  { name: 'dsh-memory-persona', file: 'dsh-memory-persona-0.3.8.tgz' },
+  { name: 'dsh-memory-yearring', file: 'dsh-memory-yearring-0.5.3.tgz' },
+  { name: 'dsh-memory-persona', file: 'dsh-memory-persona-0.4.2.tgz' },
 ]
 const META = { name: 'jianmu-all', file: 'meta/jianmu-all-0.1.0.tgz' }
 const THREE = ['package.json', 'pnpm-lock.yaml', 'cordis.patch.yml']
@@ -53,23 +51,12 @@ const say = (s) => console.log(s)
 const die = (s) => { console.error(`\n❌ ${s}`); process.exit(1) }
 
 // ── 0. 前置检查
-const nodeMajor = Number(String(process.versions.node).split('.')[0])
-if (!Number.isFinite(nodeMajor) || nodeMajor < 22) {
-  die(`需要 Node.js 22 或更高（当前 ${process.versions.node}）。\n`
-    + '   没有单独装 Node 的话，用 DSH 自带 node 运行：\n'
-    + '   "%USERPROFILE%\\.dsh\\dsh-runtimes\\dsh-primary-runtime\\dependencies\\node\\bin\\node.exe" install-jianmu.mjs')
-}
 if (!existsSync(profileDir)) die(`profile 目录不存在：${profileDir}\n   用 --profile <名字> 或 --profile <完整路径>`)
 if (!existsSync(join(profileDir, 'package.json'))) die(`不是 DSH profile（缺 package.json）：${profileDir}`)
 
 const packs = USE_META ? [META] : PACKS
 const missing = packs.filter((p) => !existsSync(join(HERE, p.file)))
-if (missing.length) {
-  if (USE_META) {
-    die(`公开版不随附元包（${META.file}）。\n   请去掉 --meta，用默认的五包安装。`)
-  }
-  die(`安装包里缺文件：${missing.map((m) => m.file).join('、')}\n   （请在解压后的发布目录里运行本脚本）`)
-}
+if (missing.length) die(`安装包里缺文件：${missing.map((m) => m.file).join('、')}\n   （请在解压后的发布目录里运行本脚本）`)
 
 say(`\n建木安装${DRY ? '（演练模式，不改任何文件）' : ''}`)
 say(`  profile：${profileDir}`)
@@ -95,34 +82,23 @@ say(`\n[1/4] 备份 → ${DRY ? '（演练跳过）' : backupDir}（${existed.le
 
 // ── 2. 装包
 function findPnpm() {
-  const nodeDir = dirname(process.execPath)
+  // 从当前 node 反推 DSH 自带 pnpm：<安装目录>/resources/runtime/primary-runtime/dependencies/node/bin/node.exe
+  //                                              → .../dependencies/pnpm/bin/pnpm.cjs
+  const derived = process.execPath.replace(/[\\/]node[\\/]bin[\\/]node(\.exe)?$/i, '').replace(/[\\/]+$/, '') + '/pnpm/bin/pnpm.cjs'
   const cands = [
     process.env.JIANMU_PNPM,
-    // 用 DSH 自带 node 启动时：<deps>/node/bin/node.exe → <deps>/pnpm/bin/pnpm.cjs
-    join(nodeDir, '..', '..', 'pnpm', 'bin', 'pnpm.cjs'),
-    // DSH 把运行时复制到 ~/.dsh/dsh-runtimes/<runtime>/dependencies/
-    join(DSH_HOME, 'dsh-runtimes', 'dsh-primary-runtime', 'dependencies', 'pnpm', 'bin', 'pnpm.cjs'),
-    // 安装版 DSH 的默认位置
-    process.env.LOCALAPPDATA
-      ? join(process.env.LOCALAPPDATA, 'Programs', 'DeepSeek Harness', 'resources', 'runtime', 'primary-runtime', 'dependencies', 'pnpm', 'bin', 'pnpm.cjs')
-      : null,
+    derived,
+    join(process.env.LOCALAPPDATA || '', 'Programs', 'DeepSeek Harness', 'resources', 'runtime', 'primary-runtime', 'dependencies', 'pnpm', 'bin', 'pnpm.cjs'),
   ].filter(Boolean)
   return cands.find((p) => existsSync(p)) || null
 }
 
 function install() {
-  // 把 tgz 复制进 profile 自己保管：以后用户清下载目录/移动发布目录，已装的依赖与重装都不受影响
-  const vendorDir = join(profileDir, '.jianmu-packages')
-  mkdirSync(vendorDir, { recursive: true })
-  // 用相对路径安装：profile 整体搬目录也不会指向旧位置
-  const files = packs.map((p) => {
-    copyFileSync(join(HERE, p.file), join(vendorDir, p.file))
-    return `.jianmu-packages/${p.file}`
-  })
+  const files = packs.map((p) => join(HERE, p.file))
   const pnpmCjs = findPnpm()
   const win = platform() === 'win32'
   // node 直调（自带 pnpm）不需要 shell；PATH 上的 npm/pnpm 是 .cmd 垫片，必须 shell，
-  // 但 shell 模式不会替我们加引号 —— 路径里有空格会被切断。
+  // 但 shell 模式不会替我们加引号 —— 安装路径里有空格时会被切断。
   const runners = []
   if (pnpmCjs) runners.push({ label: 'pnpm（DSH 自带）', cmd: process.execPath, args: [pnpmCjs, 'add', '--ignore-scripts', ...files], shell: false })
   runners.push({ label: win ? 'pnpm（PATH）' : 'pnpm', cmd: 'pnpm', args: ['add', '--ignore-scripts', ...files], shell: win })

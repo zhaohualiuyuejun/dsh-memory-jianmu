@@ -39,8 +39,37 @@ export const INJECT_SETTINGS_KEYS = Object.freeze([
   'autoRecallCues',
   'autoRecallLabOnly',
   'autoRecallLabWorkspaces',
+  // L2（2026-11-28）：每轮主动检索 + 跨天去重
+  'autoRecallEveryTurn',
+  'autoRecallSeenTtlHours',
   // P2.5 冲突卡（2026-11-12，默认关、只读）
   'conflictCard',
+  // P3 主动提醒（2026-11-21，默认关、独立段）
+  'dueRecall',
+  'dueRecallLabOnly',
+  'dueRecallLabWorkspaces',
+  'dueRecallWindowDays',
+  'dueRecallMaxChars',
+  'dueRecallCooldownMs',
+  'dueRecallMaxItems',
+  // D4 交接卡（v1.1 · 2026-11-29，默认关、labOnly、独立段）
+  'handoffCard',
+  'handoffLabOnly',
+  'handoffLabWorkspaces',
+  'handoffMaxLines',
+  'handoffMaxChars',
+  'handoffTtlDays',
+  'handoffMinClaims',
+  'handoffMaxClaims',
+  'handoffWaitMs',
+  'handoffMaxTurns',
+  // E3 主题自动预取（2026-11-26）
+  'topicPrefetch',
+  'topicPrefetchMinScore',
+  'topicPrefetchTopN',
+  'topicPrefetchMaxChars',
+  'topicPrefetchWaitMs',
+  'topicIndexEnabled',
 ])
 
 /** 合法区间：越界不静默截断，直接拒绝，免得「改了个数却不像自己想要的」 */
@@ -58,15 +87,34 @@ export const INJECT_SETTINGS_LIMITS = Object.freeze({
   autoRecallDeadlineMs: { min: 100, max: 5000, step: 50 },
   autoRecallWaitMs: { min: 0, max: 3000, step: 50 },
   autoRecallCooldownMs: { min: 0, max: 3600000, step: 1000 },
+  autoRecallSeenTtlHours: { min: 1, max: 720, step: 1 },
+  dueRecallWindowDays: { min: 1, max: 7, step: 1 },
+  dueRecallMaxChars: { min: 100, max: 1000, step: 20 },
+  dueRecallCooldownMs: { min: 0, max: 86400000, step: 60000 },
+  dueRecallMaxItems: { min: 1, max: 5, step: 1 },
+  handoffMaxLines: { min: 3, max: 6, step: 1 },
+  handoffMaxChars: { min: 120, max: 800, step: 20 },
+  handoffTtlDays: { min: 1, max: 30, step: 1 },
+  handoffMinClaims: { min: 1, max: 20, step: 1 },
+  handoffMaxClaims: { min: 20, max: 800, step: 20 },
+  handoffWaitMs: { min: 0, max: 3000, step: 50 },
+  handoffMaxTurns: { min: 1, max: 2, step: 1 },
+  topicPrefetchMinScore: { min: 0.2, max: 0.95, step: 0.01 },
+  topicPrefetchTopN: { min: 1, max: 5, step: 1 },
+  topicPrefetchMaxChars: { min: 60, max: 800, step: 10 },
+  topicPrefetchWaitMs: { min: 0, max: 3000, step: 50 },
 })
 
-const BOOL_KEYS = new Set(['injectEnabled', 'memoryLayered', 'subagentSkip', 'compactionRecall', 'autoRecall', 'autoRecallLabOnly', 'conflictCard'])
+const BOOL_KEYS = new Set(['injectEnabled', 'memoryLayered', 'subagentSkip', 'compactionRecall', 'autoRecall', 'autoRecallEveryTurn', 'autoRecallLabOnly', 'conflictCard', 'dueRecall', 'dueRecallLabOnly', 'topicPrefetch', 'topicIndexEnabled', 'handoffCard', 'handoffLabOnly'])
 const NUM_KEYS = new Set([
   'injectMaxChars', 'injectPersonaOrder', 'injectMemoryOrder', 'injectCacheMs', 'recallMaxTopics', 'recallMaxChars', 'maxBytes',
-  'autoRecallMinScore', 'autoRecallTopN', 'autoRecallMaxChars', 'autoRecallDeadlineMs', 'autoRecallWaitMs', 'autoRecallCooldownMs',
+  'autoRecallMinScore', 'autoRecallTopN', 'autoRecallMaxChars', 'autoRecallDeadlineMs', 'autoRecallWaitMs', 'autoRecallCooldownMs', 'autoRecallSeenTtlHours',
+  'dueRecallWindowDays', 'dueRecallMaxChars', 'dueRecallCooldownMs', 'dueRecallMaxItems',
+  'handoffMaxLines', 'handoffMaxChars', 'handoffTtlDays', 'handoffMinClaims', 'handoffMaxClaims', 'handoffWaitMs', 'handoffMaxTurns',
+  'topicPrefetchMinScore', 'topicPrefetchTopN', 'topicPrefetchMaxChars', 'topicPrefetchWaitMs',
 ])
 /** 字符串型字段（线索词 / 工作区列表；有长度上限，防止把整段提示词塞进来） */
-const STRING_KEYS = { autoRecallCues: 500, autoRecallLabWorkspaces: 500 }
+const STRING_KEYS = { autoRecallCues: 500, autoRecallLabWorkspaces: 500, dueRecallLabWorkspaces: 500, handoffLabWorkspaces: 500 }
 /** 枚举型字段：只接受列出的值（拼错就拒绝，别让它静默退默认） */
 const ENUM_KEYS = {
   cardSource: ['soul-md', 'jianmu'],
@@ -226,13 +274,18 @@ export function settingsCapabilities() {
     keys: [...INJECT_SETTINGS_KEYS],
     limits: { ...INJECT_SETTINGS_LIMITS },
     enums: { cardSource: ['soul-md', 'jianmu'], memoryIndexMode: ['all', 'recall', 'off'] },
-    strings: { autoRecallCues: '线索词用 | 分隔；留空用默认词表', autoRecallLabWorkspaces: '只在这些工作区生效（逗号分隔；空=只认路径含 tester 的）' },
+    strings: { autoRecallCues: '线索词用 | 分隔；留空用默认词表', autoRecallLabWorkspaces: '只在这些工作区生效（逗号分隔；空=只认路径含 tester 的）', dueRecallLabWorkspaces: '到期提醒只在这些工作区生效（逗号分隔；空=只认路径含 tester/lab 的）' },
     defaults: {
       cardSource: 'jianmu', memoryLayered: true, memoryIndexMode: 'all',
       autoRecall: false, autoRecallMinScore: 0.62, autoRecallTopN: 2, autoRecallMaxChars: 320,
       autoRecallDeadlineMs: 800, autoRecallWaitMs: 800, autoRecallCooldownMs: 60000,
       autoRecallLabOnly: true, autoRecallLabWorkspaces: '',
       conflictCard: false,
+      dueRecall: false, dueRecallLabOnly: true, dueRecallLabWorkspaces: '',
+      dueRecallWindowDays: 1, dueRecallMaxChars: 300, dueRecallCooldownMs: 43200000, dueRecallMaxItems: 2,
+      handoffCard: false, handoffLabOnly: true, handoffLabWorkspaces: '',
+      handoffMaxLines: 6, handoffMaxChars: 400, handoffTtlDays: 7,
+      handoffMinClaims: 3, handoffMaxClaims: 400, handoffWaitMs: 300, handoffMaxTurns: 2,
     },
     liveEffect: {
       injectEnabled: '当场生效（关闭立即停注入；打开时注入段会即时补注册）',
@@ -257,8 +310,27 @@ export function settingsCapabilities() {
       autoRecallCooldownMs: '下一轮生效：同会话两次召回的最小间隔',
       autoRecallCues: '下一轮生效：G0 线索词（| 分隔）',
       autoRecallLabOnly: '下一轮生效：只对实验工作区生效（默认 true）',
+  autoRecallEveryTurn: '下一轮生效：跳过线索词门槛，每轮都主动检索旧记忆（默认 false）',
+  autoRecallSeenTtlHours: '重启后生效：同一条旧记忆多久内不重复提（小时，默认 168 = 7 天）',
       autoRecallLabWorkspaces: '下一轮生效：实验白名单（逗号分隔）',
       conflictCard: '下一轮生效（默认关）：有未裁决冲突时，附一张 ≤2 条、≤300 字的 A/B 说法卡（只提示，不裁决；不占 injectMaxChars）',
+      dueRecall: '下一轮生效（默认关）：到期当天/前一天附【到期提醒】独立段（不占 injectMaxChars）',
+      dueRecallLabOnly: '下一轮生效：只对实验工作区生效（默认 true）',
+      dueRecallLabWorkspaces: '下一轮生效：到期提醒白名单（逗号分隔）',
+      dueRecallWindowDays: '下一轮生效：提前几天开始提醒（1–7）',
+      dueRecallMaxChars: '下一轮生效：到期提醒段字符预算（不占 injectMaxChars）',
+      dueRecallCooldownMs: '下一轮生效：同一条 due 的重复提醒冷却',
+      dueRecallMaxItems: '下一轮生效：每回合最多几条',
+      handoffCard: '下一轮生效（默认关）：开新对话前 1–2 轮附「上次会话线索」独立段（≤6 行、独立预算，不占 injectMaxChars）',
+      handoffLabOnly: '下一轮生效：只对实验工作区生效（默认 true）',
+      handoffLabWorkspaces: '下一轮生效：交接卡白名单（逗号分隔；空=回落到 autoRecallLabWorkspaces / 路径含 lab）',
+      handoffMaxLines: '下一轮生效：最多几行（3–6）',
+      handoffMaxChars: '下一轮生效：交接卡字符预算（不占 injectMaxChars）',
+      handoffTtlDays: '下一轮生效：上次会话超过这么多天就不再交接（默认 7）',
+      handoffMinClaims: '下一轮生效：上次会话至少几条 claims 才值得交接（默认 3）',
+      handoffMaxClaims: '下一轮生效：预取时最多看最近多少条 claims（默认 400）',
+      handoffWaitMs: '下一轮生效：组装 prompt 时最多等交接卡预取多久（0=完全不等）',
+      handoffMaxTurns: '下一轮生效：只在会话前几轮注入（1–2）',
     },
   }
 }

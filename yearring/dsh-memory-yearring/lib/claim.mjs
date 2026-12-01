@@ -13,6 +13,7 @@
  */
 import { createHash } from 'node:crypto'
 import { scanText } from './guards.mjs'
+import { normPath } from './paths.mjs'
 import {
   KINDS, EPISTEMIC, SPEAKERS, STATUSES, MAX_TITLE_CHARS, MAX_BODY_CHARS, MAX_QUOTE_CHARS, MIN_QUOTE_CHARS,
   SIMHASH_DISTANCE,
@@ -252,6 +253,21 @@ export function validateClaim(raw, env) {
     return { ok: false, reasons, warnings }
   }
 
+  // ── 工作区（D5.5 方案 A）：按锚点块确定性推导，不信 LLM 自报 ──
+  // chunk.ws 是根藏摄取时落的工作区（root.mjs 也按它统计 workspaces）。
+  // 查不到 / 空白 → 不写字段（旧 claim 自然不参与同工作区交接，宁缺毋滥）。
+  const wsSeen = []
+  for (const a of anchors) {
+    const chunk = chunksById.get(a.chunkId)
+    const ws = chunk && typeof chunk.ws === 'string' ? chunk.ws.trim() : ''
+    if (!ws) continue
+    const key = normPath(ws)
+    if (!wsSeen.some((x) => x.key === key)) wsSeen.push({ key, ws })
+  }
+  let workspace = null
+  if (wsSeen.length === 1) workspace = wsSeen[0].ws
+  else if (wsSeen.length > 1) warnings.push(`锚点跨多个工作区（${wsSeen.map((x) => x.ws).join('；')}），不写 ws（不参与交接）`)
+
   const claimGroupId = claimGroupIdOf(personaId, kind, title)
   const derivedFromHash = derivedFromHashOf(anchors)
   const claim = {
@@ -282,6 +298,8 @@ export function validateClaim(raw, env) {
     costTokens: 0,
     review: { status: 'unreviewed', by: null, at: null },
   }
+  // 可选字段：查不到就不写（不留空串）
+  if (workspace) claim.ws = workspace
   return { ok: true, claim, warnings }
 }
 

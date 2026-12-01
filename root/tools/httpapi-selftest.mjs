@@ -10,7 +10,7 @@
  *   · 测试连接：成功（维度一致）/ 维度不符 / HTTP 错误 / 超时 / 未配置 / 模型未知
  */
 import assert from 'node:assert/strict'
-import { API_PREFIX, WRITE_HEADER, SETTINGS_WRITABLE, checkWriteRequest, readJsonBody, validateSettingsPatch, publicSettings, testEmbedding } from '../lib/httpapi.mjs'
+import { API_PREFIX, WRITE_HEADER, SETTINGS_WRITABLE, checkWriteRequest, readJsonBody, validateSettingsPatch, publicSettings, testEmbedding, missingVectorSummary, reembedAdvice } from '../lib/httpapi.mjs'
 
 const results = []
 async function t(name, fn) {
@@ -104,7 +104,7 @@ console.log('\n── 设置 patch 校验 ──')
 
 await t('白名单常量与导出前缀稳定', async () => {
   assert.equal(API_PREFIX, '/api/memory-store')
-  assert.deepEqual([...SETTINGS_WRITABLE], ['autoIngest', 'embeddingApiBase', 'embeddingApiKey'])
+  assert.deepEqual([...SETTINGS_WRITABLE], ['autoIngest', 'embeddingApiBase', 'embeddingApiKey', 'archiveDir'])
 })
 
 await t('未知字段 → UNKNOWN_SETTING（不静默忽略）', async () => {
@@ -226,6 +226,66 @@ await t('返回里没有 data[0].embedding → BAD_RESPONSE', async () => {
   const fetchImpl = async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ data: [] }) })
   const r = await testEmbedding({ embed: embedOk(), model: 'm', dim: 0, fetchImpl })
   assert.equal(r.code, 'BAD_RESPONSE')
+})
+
+// ─────────────────────────────────────────────────── 缺向量汇总（P0-2）
+console.log('\n── 缺向量汇总（P0-2：首导入提示 + 一键重嵌）──')
+
+await t('没有缺向量 → totalMissing=0、无提示、不排序', async () => {
+  const r = missingVectorSummary({ scopes: { alice: { chunks: 10, vectors: { missing: 0 } } } })
+  assert.equal(r.ok, true)
+  assert.equal(r.totalMissing, 0)
+  assert.equal(r.hint, null)
+  assert.deepEqual(r.personas, [])
+})
+
+await t('多个人格缺向量 → 按缺口降序、合计正确', async () => {
+  const r = missingVectorSummary({
+    scopes: {
+      alice: { chunks: 100, vectors: { missing: 40 } },
+      bob: { chunks: 300, vectors: { missing: 300 } },
+      carol: { chunks: 50, vectors: { missing: 0 } },
+    },
+  })
+  assert.equal(r.totalMissing, 340)
+  assert.equal(r.totalChunks, 400)
+  assert.deepEqual(r.personas.map((p) => p.personaId), ['bob', 'alice'])
+  assert.ok(r.hint.includes('340'))
+})
+
+await t('费用估算按「全部块 × 60 token × ¥0.5/百万」算，不按缺块', async () => {
+  const r = missingVectorSummary({ scopes: { alice: { chunks: 1000, vectors: { missing: 200 } } } })
+  const row = r.personas[0]
+  assert.equal(row.estTokens, 60000)
+  assert.equal(row.estYuan, 0.03)
+  assert.equal(row.missing, 200)
+  assert.ok(row.note.includes('全部块'))
+})
+
+await t('坏输入不抛（null / 缺 vectors / 负数）', async () => {
+  assert.deepEqual(missingVectorSummary(null).personas, [])
+  const r = missingVectorSummary({ scopes: { a: { chunks: 'x' }, b: { chunks: 5, vectors: { missing: -3 } } } })
+  assert.equal(r.totalMissing, 0)
+})
+
+await t('导完提示：written=0 → null（没写就不提示）', async () => {
+  assert.equal(reembedAdvice({ written: 0, personas: ['a'], dataRoot: 'C:/x' }), null)
+  assert.equal(reembedAdvice(null), null)
+})
+
+await t('导完提示：带人数 / 端点 / 可复制的 CLI（dataRoot 加引号）', async () => {
+  const r = reembedAdvice({ written: 3770, personas: ['bob'], dataRoot: 'C:/Users/Public/.dsh/memory-jianmu' })
+  assert.equal(r.needed, true)
+  assert.equal(r.missing, 3770)
+  assert.equal(r.endpoint, 'POST /api/memory-store/reembed')
+  assert.ok(r.cli.includes('--mode full --apply --persona bob'))
+  assert.ok(r.cli.includes('"C:/Users/Public/.dsh/memory-jianmu"'))
+  assert.ok(r.message.includes('3770'))
+})
+
+await t('导完提示：没有 personas → CLI 用 --persona all', async () => {
+  const r = reembedAdvice({ written: 3, personas: [], dataRoot: 'D:/x' })
+  assert.ok(r.cli.endsWith('--persona all'))
 })
 
 // ─────────────────────────────────────────────────────────── 收尾

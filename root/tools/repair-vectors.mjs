@@ -83,6 +83,16 @@ async function postJson(url, body, { headers = {}, timeoutMs = 180000 } = {}) {
 }
 
 function loadEmbedCfg() {
+  // 一键重嵌端点（1.1 D6）：根藏设置里的密钥通过环境变量传进来，优先于寻枝配置。
+  const envKey = String(process.env.JIANMU_EMBED_API_KEY || '').trim()
+  if (envKey) {
+    return {
+      apiKey: envKey,
+      apiBase: String(process.env.JIANMU_EMBED_API_BASE || '').trim() || DEFAULT_BASE,
+      model: String(process.env.JIANMU_EMBED_MODEL || '').trim() || DEFAULT_MODEL,
+      provider: 'cloud',
+    }
+  }
   const file = join(homedir(), '.dsh', 'session-recall', 'config.json')
   if (!existsSync(file)) throw new Error('找不到寻枝配置：' + file)
   const cfg = JSON.parse(readFileSync(file, 'utf8'))

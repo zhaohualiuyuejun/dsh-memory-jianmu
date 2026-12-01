@@ -19,6 +19,8 @@ import {
   withPersonaLock, resolveCardId, personaIdByName,
 } from './store.mjs'
 import { parseCard, templateCard, replaceZones, serializeCard, protectedDiff, sha256, zoneOutline } from './card.mjs'
+// v1.1 D3·C2：卡片正文也是「外部文字」（AI 草稿/导入内容会直接落盘），写前必须扫
+import { scanText } from './scan.mjs'
 import { validateSettingsPatch, pickInjectSettings, invalidateRegistrySettingsSync, INJECT_SETTINGS_KEYS } from './settings.mjs'
 import { invalidateSyncCache } from './cardsync.mjs'
 import { SCHEMA_VERSION, CONTRACT_VERSION, VERSION } from './version.mjs'
@@ -200,7 +202,7 @@ function registryCardEntry(card, manifest) {
 
 export async function createCard({
   dataRoot, cardId, name, personaId, memoryScope, content, source = 'manual',
-  expectedGeneration, confirm = false, author = 'user',
+  expectedGeneration, confirm = false, author = 'user', allowScanRed = false,
 }) {
   if (!confirm) return err('CONFIRM_REQUIRED', '新建卡必须带 confirm=true')
   if (!isSafeCardId(cardId)) return err('BAD_CARD_ID', `cardId 非法：${cardId}（[a-z0-9][a-z0-9_-]{0,63}）`)
@@ -222,6 +224,14 @@ export async function createCard({
       ? String(content)
       : templateCard(name || personas[pid]?.displayName || cardId, pid)
     const parsed = parseCard(body)
+    // D3 · C2：写前扫描。红项默认拒绝；「忽略以上」在防御规则里是合法引用，
+    // 所以显式 allowScanRed=true 才放行（有摩擦、不是死路）。
+    const scan = scanText(parsed.body, `card:${cardId}`)
+    if (!allowScanRed && scan.hits.some((h) => h.level === 'red')) {
+      return err('SCAN_RED', '卡片正文命中注入/敏感红项，拒绝新建（确认无恶意后传 allowScanRed=true）', {
+        hits: scan.hits.filter((h) => h.level === 'red'),
+      })
+    }
     if (parsed.frontMatter?.id && parsed.frontMatter.id !== cardId) {
       return err('CARD_ID_MISMATCH', `提交内容的 id=${parsed.frontMatter.id} 与目标卡 ${cardId} 不一致`)
     }
@@ -290,7 +300,7 @@ export async function createCard({
 
 export async function saveCard({
   dataRoot, cardId, content, behavior, style, expectedGeneration, confirm = false,
-  note = '', author = 'user', allowProtectedSectionsChange = false,
+  note = '', author = 'user', allowProtectedSectionsChange = false, allowScanRed = false,
 }) {
   if (!confirm) return err('CONFIRM_REQUIRED', '保存必须带 confirm=true')
   const resolved = await resolveCardId(dataRoot, { cardId })
@@ -327,6 +337,13 @@ export async function saveCard({
 
     const parsedNew = parseCard(newBody)
     if (!parsedNew.body.trim()) return err('CARD_PARSE_FAILED', '保存后的卡正文为空')
+    // D3 · C2：写前扫描（口径同 memory_append / createCard）
+    const scan = scanText(parsedNew.body, `card:${id}`)
+    if (!allowScanRed && scan.hits.some((h) => h.level === 'red')) {
+      return err('SCAN_RED', '卡片正文命中注入/敏感红项，拒绝保存（确认无恶意后传 allowScanRed=true）', {
+        hits: scan.hits.filter((h) => h.level === 'red'),
+      })
+    }
 
     const before = parseCard(current.raw)
     const changedProtected = protectedDiff(before, parsedNew)

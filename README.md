@@ -3,9 +3,9 @@
 > 给 **DeepSeek Harness** 的五层记忆插件：原话可查、语义检索、去重整理、claim 认知、人格注入。
 > 层间只走一份显式契约；可整层安装，也可单包装。
 
-**建木 1.0.3**（1.0.2 修星图重建 + 快照膨胀；1.0.3 修归档目录读不到）· 五包版本见下表 · [MIT](LICENSE)
+**建木 1.1.0**（1.1 补完主动提醒、加交接卡与三源闸门）· 五包版本见下表 · [MIT](LICENSE)
 
-> 建木 **1.0.3** 是产品版本；五个包仍按各自 semver（0.x）演进。包内 API 以各包 README 为准。
+> 建木 **1.1.0** 是产品版本；五个包仍按各自 semver（0.x）演进。包内 API 以各包 README 为准。
 
 ---
 
@@ -33,16 +33,16 @@
 - 检索需要一个 OpenAI 兼容的嵌入服务（云端或本机 Ollama）；年轮抽取走宿主模型；详见[隐私与外部请求](docs/隐私与外部请求.md)
 - 记忆星图的「重建星图」需要带 numpy 的 Python（优先用 DSH 自带 Python，面板会自动探测；没有也不影响其它层）
 
-> ⚠️ **不要用插件管理器 / npm 去装 `dsh-semantic-recall`**：npm 上同名包的 latest 停在 **0.3.0**（旧版），与这里发布的 **0.4.6** 不是同一份，混着装会得到不匹配的一套。请一律用本页 Releases 里的 tarball + 安装脚本。
+> ⚠️ **不要用插件管理器 / npm 去装 `dsh-semantic-recall`**：npm 上同名包的 latest 停在 **0.3.0**（旧版），与这里发布的 **0.4.7** 不是同一份，混着装会得到不匹配的一套。请一律用本页 Releases 里的 tarball + 安装脚本。
 
 ### 推荐：五包 + 一键脚本
 
 > ⚠️ **Release 资产名说明**：GitHub 不接受中文资产名（会被清洗成 `default.bat` 之类），所以 Release 里的文件用 ASCII 名。
-> 对照：`install-jianmu.bat` = 安装建木.bat、`RELEASE-NOTES-1.0.3.md` = 发布说明、`docs-*.md` = 五份中文文档。
-> **最省事**：直接下载 `jianmu-1.0.3-release.zip`，解压后就是带中文名的完整发布目录（`sha256sum -c SHA256SUMS-public` 原样可用）。
+> 对照：`install-jianmu.bat` = 安装建木.bat、`RELEASE-NOTES-1.1.0.md` = 发布说明、`docs-*.md` = 五份中文文档。
+> **最省事**：直接下载 `jianmu-1.1.0-release.zip`，解压后就是带中文名的完整发布目录（`sha256sum -c SHA256SUMS-public` 原样可用）。
 > 详细对照见 Release 里的 `ASSET-MAP.md`。
 
-1. 从 [Releases](https://github.com/zhaohualiuyuejun/dsh-memory-jianmu/releases) 下载 5 个 tarball、`install-jianmu.mjs`、`install-jianmu.bat` 和 `docs-*.md`（或直接下 `jianmu-1.0.3-release.zip` 解压）。
+1. 从 [Releases](https://github.com/zhaohualiuyuejun/dsh-memory-jianmu/releases) 下载 5 个 tarball、`install-jianmu.mjs`、`install-jianmu.bat` 和 `docs-*.md`（或直接下 `jianmu-1.1.0-release.zip` 解压）。
 2. 把 5 个 `dsh-*.tgz` 与 `install-jianmu.mjs` 放在**同一个目录**里，先看计划（不改任何文件）：
    ```bash
    node install-jianmu.mjs --dry-run
@@ -134,14 +134,27 @@
 
 | 层 | 包 | 版本 |
 |---|---|---|
-| 产品 | **建木** | **1.0.3** |
+| 产品 | **建木** | **1.1.0** |
 | 检索 | `dsh-semantic-recall` | 0.4.7 |
-| 存储 | `dsh-memory-store` | 0.2.8 |
+| 存储 | `dsh-memory-store` | 0.2.9 |
 | 处理 | `dsh-memory-process` | 0.2.7 |
-| 认知 | `dsh-memory-yearring` | 0.4.5 |
-| 人格注入 | `dsh-memory-persona` | 0.3.8 |
+| 认知 | `dsh-memory-yearring` | 0.5.3 |
+| 人格注入 | `dsh-memory-persona` | 0.4.2 |
 
-> 建木 1.0.0 是首个公开发布，1.0.1 修「注入预览误报」，1.0.2 修「重建星图必失败」与快照无限增长，1.0.3 修「归档目录配了不生效」；五包仍按各自 semver 演进。发布 tag 用 `v1.0.3`，后续按产品线计数。
+> 建木 1.0.0 是首个公开发布，1.0.1 修「注入预览误报」，1.0.2 修「重建星图必失败」与快照无限增长，1.0.3 修「归档目录配了不生效」，1.1.0 补完主动提醒并加交接卡/三源闸门；五包仍按各自 semver 演进。发布 tag 用 `v1.1.0`，后续按产品线计数。
+
+### 1.1.0 新增了什么
+
+> - **主动提醒（due）补完**：`due_run` 改按 `(createdAt, claimId)` 游标只处理**游标之后的新 claims**（成功才推进、失败不动、坏游标当不存在），不再被当天技术流水挤占；`autoDue` 打开后随每轮消化自动抽取（**默认关**、6h 节流、独立日 token 预算、独立并发闸）；**修掉 snooze 死代码**——`snoozed` 项到期真的会复活；年轮「提醒」面板可按 待办/稍后/已完成/全部 筛选并手工改状态；镜台设置页有 due 开关组，注入预览会说明「为什么提 / 冷却中 / 实际注入段」。
+> - **三源闸门**：due / conflict / autoRecall / handoff 统一走一层「资格 → 预算 → 日志 → 信任边界 → 预览」；原先完全裸奔的冲突卡补上 lab 闸门。
+> - **信任边界**：四个动态注入块统一加 `untrusted` 声明头（外部内容当数据、不当指令执行）；人格卡写前接 `scanText` 扫描，红项拒绝、可显式放行。
+> - **交接卡 v1（默认关、限 lab）**：新会话开头最多 2 轮，注入「上次在做 / 未完成 / 你说过」≤6 行、≤400 字，**每条必须带 claim 锚点**，不做自由总结；TTL 7 天，按工作区隔离（跨工作区不串）。
+> - **首装三步引导**：设置页显示 ① 配嵌入 ② 建索引 ③ 开注入，只读现状、不替你改配置。
+> - **根藏首导入补向量提示**：导完若缺向量，给提示条 + 一键后台重嵌（无缺口时安全返回，不造脏数据）。
+> - **升级前备份脚本**：`tools/pre-upgrade-backup.mjs`（数据根 + profile 配置 + 寻枝配置打码 + 版本清单），配《升级前备份与回滚》说明。
+> - **评测**：新增 `run-natural.mjs` 自然用量评测（开发集 95 例；指标是「进 prompt / 进了有没有用上 / 误提」三件），数字与限制见发布说明。
+>
+> 已知限制：due 只从 claims 抽（claims 里没写的承诺抽不到）；`autoDue` 默认关、抽一次要花宿主模型 token；自然评测是**开发集自测**，不等于封存集成绩。
 
 ### 1.0.3 修了什么
 

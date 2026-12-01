@@ -60,7 +60,7 @@ eq('pick：topN 封顶', p6.hits.length, 2)
 eq('render：空 → 空串', renderBlock([]), '')
 eq('render：单行压平空白', renderHitLine({ dateText: '2026-01-02', role: 'assistant', text: '  多   空格\n换行 ' }), '- 2026-01-02 · 助手：多 空格 换行')
 const block = renderBlock([hit(), { ...hit(), role: 'assistant', dateText: '2026-09-09', text: '根藏备份放 备份盘。' }])
-ok('render：有标题与免责句', block.includes('【可能相关的旧记忆') && block.includes('不要主动提起'))
+ok('render：有标题与免责句（L2 新口吻）', block.includes('【更早的记忆') && block.includes('自然带出') && block.includes('对不上就不要提'))
 ok('render：两条都在', block.split('\n').filter((l) => l.startsWith('- ')).length === 2)
 
 // ── 4. 状态机 ─────────────────────────────────────────────────────────────

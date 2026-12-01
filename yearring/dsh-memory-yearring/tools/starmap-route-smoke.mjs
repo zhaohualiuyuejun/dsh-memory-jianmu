@@ -38,6 +38,8 @@ ok(status.ok === true && status.ready === true, '有数据 ready')
 const personas = status.personas || []
 ok(personas.length >= 1, `personas ${personas.map((p) => p.id).join(',')}`)
 const pid = personas[0].id
+ok(Number.isFinite(personas[0].claims) && Number.isFinite(personas[0].missingVectors),
+  `persona 带 claims/missingVectors（${personas[0].claims}/${personas[0].missingVectors}）`)
 
 const stats = await call(`/api/jianmu-starmap/stats?personaId=${pid}`)
 ok(stats.status === 200 && JSON.parse(stats.body.toString('utf8')).points > 0, 'stats 可读且有点数')
@@ -64,15 +66,16 @@ const missing = await call('/api/jianmu-starmap/stats?personaId=__nope__')
 ok(missing.status === 404, '无数据 404')
 
 // ── 构建端点（用假 runner，不真跑 python）────────────────────────
-const fake = { started: 0, lastPersonas: null }
+const fake = { started: 0, lastPersonas: null, lastBackfill: null }
 const fakeRunning = {
-  start({ personas }) {
+  start({ personas, backfill }) {
     fake.started++
     fake.lastPersonas = personas
-    return { ok: true, code: 'STARTED', status: { running: true, startedAt: new Date().toISOString(), elapsedMs: 0, ok: null, code: null, personas, pid: 4242, tail: '' } }
+    fake.lastBackfill = backfill
+    return { ok: true, code: 'STARTED', status: { running: true, startedAt: new Date().toISOString(), elapsedMs: 0, ok: null, code: null, personas, backfill: Boolean(backfill), phase: null, pid: 4242, tail: '' } }
   },
   status() {
-    return { running: false, startedAt: null, elapsedMs: 1234, ok: true, code: 'OK', personas: [], pid: null, tail: '[starmap] 已写入 …' }
+    return { running: false, startedAt: null, elapsedMs: 1234, ok: true, code: 'OK', personas: [], backfill: false, phase: null, pid: null, tail: '[starmap] 已写入 …' }
   },
   kill() {},
 }
@@ -107,9 +110,16 @@ ok(fake.started === 1 && String(fake.lastPersonas) === 'alice,bob', '构建收�
 const bodyConfirm = await callWith(buildRoute, '/api/jianmu-starmap/build', { method: 'POST', body: '{"confirm":1,"personas":["alice"]}' })
 ok(bodyConfirm.status === 202, 'JSON body confirm 也可启动')
 
+const bfBuild = await callWith(buildRoute, '/api/jianmu-starmap/build?confirm=1&backfill=1&personas=alice', { method: 'POST' })
+ok(bfBuild.status === 202 && fake.lastBackfill === true, 'backfill=1 传到 runner')
+
+const bfDefault = await callWith(buildRoute, '/api/jianmu-starmap/build?confirm=1&personas=alice', { method: 'POST' })
+ok(bfDefault.status === 202 && fake.lastBackfill === false, '默认构建不带 backfill（0 网络）')
+
 const statusRes = await callWith(buildRoute, '/api/jianmu-starmap/build-status')
 const stJson = JSON.parse(statusRes.body.toString('utf8'))
 ok(statusRes.status === 200 && 'running' in stJson && 'tail' in stJson && stJson.ok === true, 'build-status 字段齐全')
+ok('phase' in stJson && 'backfill' in stJson, 'build-status 带 phase/backfill')
 
 const conflict = await callWith(busyRoute, '/api/jianmu-starmap/build?confirm=1', { method: 'POST' })
 ok(conflict.status === 409 && JSON.parse(conflict.body.toString('utf8')).code === 'BUILD_RUNNING', '并发构建 → 409')

@@ -108,19 +108,28 @@ def pca_1d(Y):
 def build(persona):
     claims = load_claims(persona)
     kv = load_vecs()
-    rows, sel = [], []
-    miss = 0
+    rows, sel, missing = [], [], []
     for c in claims:
         hit = kv.get(sha1(text_of(c))[:20])
         if hit is None:
-            miss += 1
+            missing.append(c)
             continue
         rows.append(hit); sel.append(c)
+    miss = len(missing)
+    N = len(sel)
+    if N == 0:
+        print(f"{persona}: claims={len(claims)} 有向量=0 缺={miss} —— 没有可画的点；"
+              f"先在面板点「补向量并重建」补齐 claim 向量", file=sys.stderr)
+        return False
     X = np.asarray(rows, dtype=np.float32)
     X /= np.linalg.norm(X, axis=1, keepdims=True)
-    N = len(sel)
     k = branch_count(N)
     print(f"{persona}: claims={len(claims)} 有向量={N} 缺={miss} → 枝数 k={k}")
+    if miss:
+        print(f"   ⚠ {miss} 条 claim 没有向量，未画进星图（面板「补向量并重建」可补齐）")
+        for c in missing[:5]:
+            t = (c.get("title") or c.get("body") or "").strip().replace("\n", " ")[:40]
+            print(f"     · {t}")
 
     lab, cen = kmeans(X, k, seed=42)
     sizes = np.bincount(lab, minlength=k)
@@ -266,6 +275,11 @@ def build(persona):
         "builtAt": __import__("datetime").datetime.now().isoformat(timespec="seconds"),
         "persona": persona,
         "claims": len(claims), "points": N, "missingVectors": miss,
+        # 前 8 条缺失样例：面板/日志据此告诉用户「少的是哪几条」，而不是只给一个数字
+        "missingSamples": [{
+            "claimId": c.get("claimGroupId") or c.get("claimId") or "",
+            "title": (c.get("title") or c.get("body") or "").strip().replace("\n", " ")[:60],
+        } for c in missing[:8]],
         "k": k, "kFormula": "clamp(round(sqrt(N/10)),8,30)",
         "tRange": [int(t_min), int(t_max)],
         "layout": {"mode": "bands", "yTop": Y_TOP, "yBot": Y_BOT, "rMin": R_MIN, "rMax": R_MAX},
@@ -291,6 +305,7 @@ def build(persona):
         hs = Counter(str(sel[i].get("topicHint") or "").strip() for i in idx)
         print(f"   b{j:02d} n={len(idx):4d} sub={int(subs[idx].max())+1} | " + "、".join(f"{h}({v})" for h, v in hs.most_common(3)))
     print("  自动名：", " | ".join(f"{j}:{auto[j]}" for j in range(min(k, 28))))
+    return True
 
 def discover_personas():
     """默认人格 = <dataRoot>/year/ 下真正有 claims.jsonl 的目录。
@@ -313,7 +328,9 @@ if __name__ == "__main__":
         if not os.path.isfile(file):
             print(f"[starmap] 跳过年轮数据不存在的人格：{p}（缺 {file}）", file=sys.stderr)
             continue
-        build(p)
+        if build(p) is False:
+            print(f"[starmap] 跳过 {p}：没有可画的点（claim 向量全缺）", file=sys.stderr)
+            continue
         built += 1
     if built == 0:
         sys.exit(1)

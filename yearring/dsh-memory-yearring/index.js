@@ -16,7 +16,9 @@ import { join, resolve } from 'node:path'
 import { existsSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { loadHostDeps } from './lib/hostdeps.mjs'
-import { defaultDataRoot, isSafePersonaId, PERSONA_UNASSIGNED, yearDir } from './lib/paths.mjs'
+import {
+  defaultDataRoot, isSafePersonaId, PERSONA_UNASSIGNED, yearDir, assertYearWrite,
+} from './lib/paths.mjs'
 import { checkToolName, checkToolSurface } from './lib/guards.mjs'
 import { VERSION, ALLOWED_TOOLS, KINDS, STATUSES, EPISTEMIC } from './lib/version.mjs'
 import { readIdentity, listScopes } from './lib/root.mjs'
@@ -28,12 +30,24 @@ import {
   apiContext, apiStatus, apiTopics, apiClaims, apiClaim, apiVerify,
 } from './lib/api.mjs'
 import { toErrInfo } from './lib/errors.mjs'
+import { listDue, dueStats, appendDue, setDueState, dueCandidates, recordRemind } from './lib/due.mjs'
+import { extractDue } from './lib/due-extract.mjs'
+import {
+  readDueCursor, writeDueCursor, selectClaimsByCursor, sortClaimsByCreatedAt,
+} from './lib/due-cursor.mjs'
+import { appendJsonl } from './lib/fsatomic.mjs'
+import { readClaims } from './lib/store.mjs'
+import { estimateTokens, costYuan } from './lib/llm.mjs'
 import { previewMoveClaims, moveClaims, rebuildAfterMove, rollbackMoveClaims } from './lib/hardclaim.mjs'
 import { makeStarmapRoute } from './lib/starmap-routes.mjs'
 
 const STARMAP_UI_DIR = fileURLToPath(new URL('./starmap-ui/', import.meta.url))
 
-const WRITE_TOOLS = new Set(['jianmu_year_run', 'jianmu_year_rebuild'])
+const WRITE_TOOLS = new Set([
+  'jianmu_year_run', 'jianmu_year_rebuild',
+  // 主动提醒（v1.1）：import / set_state / run 都是写；list/stats 只读
+  'jianmu_year_due_import', 'jianmu_year_due_set_state', 'jianmu_year_due_run',
+])
 
 const hostDeps = await loadHostDeps()
 const z = hostDeps.z
@@ -87,6 +101,17 @@ export const Config = !z ? undefined : z.object({
     .description('单批输出 token 上限（默认 8000；别超过模型上限）'),
   autoDigestDailyTokenBudget: z.natural().default(1200000).extra('volatile', true)
     .description('每人每天自动消化最多消耗多少 token（安全阀；用满后当天暂停自动，手动 run 不受影响）'),
+  // ── 主动提醒自动抽取（v1.1 · D1）：默认关，lab 手动开 ──
+  autoDue: z.boolean().default(false).extra('volatile', true)
+    .description('提醒自动抽取：消化一轮有新 claims 后自动从那批 claims 抽 due（独立预算；默认关，需手动打开）'),
+  autoDueMaxClaims: z.natural().default(300).extra('volatile', true)
+    .description('单次自动抽取最多处理多少条 claims'),
+  autoDueThrottleMinutes: z.natural().default(360).extra('volatile', true)
+    .description('两次自动抽取最小间隔（分钟，默认 360 = 6 小时）'),
+  autoDueDailyTokenBudget: z.natural().default(200000).extra('volatile', true)
+    .description('每人每天自动抽取的 token 上限（与消化预算分开，互不挤占）'),
+  autoDueMinClaims: z.natural().default(1).extra('volatile', true)
+    .description('本轮消化新增 claims 低于这个数就不触发抽取（省调用）'),
 })
 
 const DEFAULTS = Object.freeze({
@@ -111,6 +136,11 @@ const DEFAULTS = Object.freeze({
   autoDigestMaxRounds: 8,
   autoDigestBudgetTokens: 8000,
   autoDigestDailyTokenBudget: 1200000,
+  autoDue: false,
+  autoDueMaxClaims: 300,
+  autoDueThrottleMinutes: 360,
+  autoDueDailyTokenBudget: 200000,
+  autoDueMinClaims: 1,
 })
 
 function normalizeConfig(cfg) {
@@ -231,6 +261,19 @@ export function apply(ctx, config) {
       if (row?.user && typeof row.user === 'object') out = { ...out, ...pickSettingFields(row.user) }
     } catch { /* 设置服务不可用就用启动时的值 */ }
     return out
+  }
+
+  /** 当前 profile 里这个插件条目的设置视图（对齐根藏：revision 用于 CAS，update 用于写） */
+  const settingsRow = () => {
+    const service = settingsSvc()
+    if (!service || typeof service.describe !== 'function') return null
+    let rows
+    try { rows = service.describe() } catch { return null }
+    if (!Array.isArray(rows)) return null
+    const ids = [findEntryId(), name]
+    const row = rows.find((r) => r?.ns && ids.includes(r.ns))
+    if (!row) return null
+    return { service, row, revision: Number(row.revision) || 0 }
   }
 
   /**
@@ -527,6 +570,196 @@ export function apply(ctx, config) {
     },
   })
 
+  // ── 工具 8：due_list（只读）——主动提醒 v1.1
+  tool({
+    name: 'jianmu_year_due_list',
+    description: '主动提醒·列表：按状态/到期日列出 due 记录（append-only 折叠后的当前视图）。只读；数据在 year/<personaId>/due/due.jsonl。',
+    parameters: {
+      personaId: { type: 'string', description: '人格 scope（不填按工作区解析）' },
+      status: { type: 'string', description: '只看某状态', enum: ['open', 'acknowledged', 'done', 'canceled', 'snoozed'] },
+      dueDateFrom: { type: 'string', description: '到期日下限 YYYY-MM-DD（含）' },
+      dueDateTo: { type: 'string', description: '到期日上限 YYYY-MM-DD（含）' },
+      limit: { type: 'number', description: '最多几条（默认 50）' },
+    },
+    async execute(args, exec) {
+      const p = await resolvePersona(args, exec)
+      if (!p.ok) return p
+      return listDue({
+        dataRoot: dataRoot(), personaId: p.personaId,
+        status: args.status ? String(args.status) : undefined,
+        dueDateFrom: args.dueDateFrom ? String(args.dueDateFrom) : undefined,
+        dueDateTo: args.dueDateTo ? String(args.dueDateTo) : undefined,
+        limit: Number(args.limit) || 50,
+      })
+    },
+  })
+
+  // ── 工具 9：due_stats（只读）
+  tool({
+    name: 'jianmu_year_due_stats',
+    description: '主动提醒·状态：事件行数 / 唯一记录 / 按状态与 owner 分布 / 坏行。degraded 与 corrupt 必须原样告知用户。',
+    parameters: {
+      personaId: { type: 'string', description: '人格 scope（不填按工作区解析）' },
+    },
+    async execute(args, exec) {
+      const p = await resolvePersona(args, exec)
+      if (!p.ok) return p
+      return dueStats({ dataRoot: dataRoot(), personaId: p.personaId })
+    },
+  })
+
+  // ── 工具 10：due_import（写；dryRun 默认）
+  tool({
+    name: 'jianmu_year_due_import',
+    description: '主动提醒·导入：把已抽好的 due 记录写进 due.jsonl（append-only，latest-wins）。默认 dryRun 只校验；confirm=true 才写。owner 缺失或 dueDate 非法整条拒收（fail-closed，设计稿 §15）。',
+    parameters: {
+      personaId: { type: 'string', description: '人格 scope（不填按工作区解析）' },
+      records: { type: 'array', description: 'due 记录数组：{kind,title,dueDate,owner,dateText?,datePrecision?,confidence?,detail?,anchors?}', items: { type: 'object', additionalProperties: true } },
+      dryRun: { type: 'boolean', description: '默认 true（只校验不写）；确认后传 dryRun=false + confirm=true' },
+      confirm: { type: 'boolean', description: '真写确认' },
+    },
+    async execute(args, exec, cfg) {
+      const p = await resolvePersona(args, exec)
+      if (!p.ok) return p
+      const records = Array.isArray(args.records) ? args.records : []
+      if (args.dryRun !== false) {
+        const valid = records.filter((r) => r && r.title && /^\d{4}-\d{2}-\d{2}$/.test(String(r.dueDate || ''))
+          && ['user', 'assistant', 'unknown'].includes(r.owner)
+          && ['commit', 'appointment', 'borrow_return', 'deadline', 'renewal'].includes(r.kind))
+        return {
+          ok: true, dryRun: true,
+          wouldWrite: valid.length, rejected: records.length - valid.length,
+          note: '默认只校验；确认后传 dryRun=false + confirm=true',
+        }
+      }
+      const g = requireWrite(cfg)
+      if (g) return g
+      if (!args.confirm) return { ok: false, code: 'CONFIRM_REQUIRED', note: '真写必须 confirm=true' }
+      return appendDue({ dataRoot: dataRoot(), personaId: p.personaId, records })
+    },
+  })
+
+  // ── 工具 11：due_set_state（写）
+  tool({
+    name: 'jianmu_year_due_set_state',
+    description: '主动提醒·改状态：open→acknowledged/done/canceled/snoozed（append 覆盖，不物理删）。只认显式操作，不自动推断 done。',
+    parameters: {
+      personaId: { type: 'string', description: '人格 scope（不填按工作区解析）' },
+      dueId: { type: 'string', description: '要改的 dueId' },
+      status: { type: 'string', description: '目标状态', enum: ['open', 'acknowledged', 'done', 'canceled', 'snoozed'] },
+      note: { type: 'string', description: '备注（可选）' },
+      snoozedUntil: { type: 'string', description: 'snoozed 时到什么时候（ISO，可选）' },
+    },
+    async execute(args, exec, cfg) {
+      const p = await resolvePersona(args, exec)
+      if (!p.ok) return p
+      const g = requireWrite(cfg)
+      if (g) return g
+      return setDueState({
+        dataRoot: dataRoot(), personaId: p.personaId,
+        dueId: args.dueId ? String(args.dueId) : '',
+        status: args.status ? String(args.status) : '',
+        note: args.note ? String(args.note) : undefined,
+        snoozedUntil: args.snoozedUntil ? String(args.snoozedUntil) : undefined,
+        actor: 'user',
+      })
+    },
+  })
+
+  // ── 工具 12：due_run（写；dryRun 默认）——从 claims 抽 due
+  tool({
+    name: 'jianmu_year_due_run',
+    description: '主动提醒·抽取：从年轮 claims 抽 due（默认 dryRun 只估算；confirm=true 才调模型并写 due.jsonl）。默认走游标，只处理「上次之后的新 claims」，同批不会重复花钱（A2）；useCursor=false 才回到旧的最近 N 条口径。日期交确定性解析器，owner 从 speaker 映射，没有逐字 quote 一律丢弃。',
+    parameters: {
+      personaId: { type: 'string', description: '人格 scope（不填按工作区解析）' },
+      limit: { type: 'number', description: '本次最多处理多少条 claims（默认 200）' },
+      useCursor: { type: 'boolean', description: '默认 true：只抽游标之后的新 claims，成功后推进游标；false = 旧口径（recent/oldest 各取 N 条，不动游标）' },
+      order: { type: 'string', description: 'useCursor=false 时的选材顺序：recent（默认，最近的优先）| oldest（从最早开始，回溯/补历史）' },
+      dryRun: { type: 'boolean', description: '默认 true（不调模型不写）；确认后传 dryRun=false + confirm=true' },
+      confirm: { type: 'boolean', description: '真跑确认（会真实调模型并产生费用）' },
+    },
+    async execute(args, exec, cfg) {
+      const p = await resolvePersona(args, exec)
+      if (!p.ok) return p
+      const limit = Math.max(1, Number(args.limit) || 200)
+      const rc = await readClaims(dataRoot(), p.personaId)
+      // 2026-11-28：latestByGroup 的 Map 顺序是「claimId 首次出现」，不是 createdAt。
+      // 游标按 createdAt 比较，必须显式排序，否则会漏抽/重抽。
+      const all = sortClaimsByCreatedAt(
+        [...rc.latestByGroup.values()].filter((c) => !rc.supersededIds.has(c.claimId)),
+      )
+      if (!all.length) return { ok: true, note: '没有可抽取的 claims（先跑 jianmu_year_run）' }
+
+      const useCursor = args.useCursor !== false
+      const cursorRead = await readDueCursor({ dataRoot: dataRoot(), personaId: p.personaId })
+      let claims
+      let select
+      if (useCursor) {
+        // 追平语义：createdAt 升序取游标之后最早的 limit 条；order 在游标模式下不适用
+        select = selectClaimsByCursor({ claims: all, cursor: cursorRead.cursor, limit })
+        claims = select.claims
+      } else {
+        const order = args.order === 'oldest' ? 'oldest' : 'recent'
+        claims = order === 'oldest' ? all.slice(0, limit) : all.slice(-limit)
+        select = { ok: true, claims, pending: all.length, total: all.length, hasMore: false, cursorUsed: false }
+      }
+      const runId = `due-${Date.now().toString(36)}`
+      const meta = {
+        order: args.order === 'oldest' ? 'oldest' : 'recent',
+        useCursor,
+        runId,
+        cursorBefore: cursorRead.cursor,
+        cursorCorrupt: Boolean(cursorRead.corrupt),
+        pending: select.pending, total: select.total, hasMore: select.hasMore,
+      }
+      if (!claims.length) {
+        return {
+          ok: true, ...meta,
+          note: useCursor ? '游标之后没有新 claims（已经抽到最新）' : '没有可抽取的 claims',
+        }
+      }
+      if (args.dryRun !== false) {
+        const promptTokens = estimateTokens(claims.map((c) => `${c.claimId} ${c.anchor?.quote || ''}`).join('\n'))
+        const est = costYuan({ promptTokens, outputTokens: Math.ceil(promptTokens * 0.6) }, pricingOf(cfg))
+        return {
+          ok: true, dryRun: true, ...meta, claims: claims.length,
+          estimatedPromptTokens: promptTokens, estimatedYuan: est,
+          note: '确认后传 dryRun=false + confirm=true（会真实调模型）',
+        }
+      }
+      const g = requireWrite(cfg)
+      if (g) return g
+      if (!args.confirm) return { ok: false, code: 'CONFIRM_REQUIRED', note: '真跑必须 confirm=true' }
+      const r = await extractDue({
+        llmCtx: getLlm(), claims,
+        provider: cfg.llmProvider, model: cfg.llmModel,
+        maxTokens: cfg.maxOutputTokens, timeoutMs: cfg.timeoutMs,
+      })
+      const w = await appendDue({ dataRoot: dataRoot(), personaId: p.personaId, records: r.records, runMeta: { runId } })
+      // 游标推进只看「抽取成功」：即使 extracted=0（这批没有 due）也要推进，
+      // 否则下次又从同一批开始、反复花 token。抽取抛错则根本走不到这里。
+      let cursorAfter = null
+      if (useCursor) {
+        const last = claims[claims.length - 1]
+        const adv = await writeDueCursor({
+          dataRoot: dataRoot(), personaId: p.personaId,
+          lastCreatedAt: Number(last.createdAt) || 0,
+          lastClaimId: String(last.claimId),
+          lastRunId: runId,
+        })
+        cursorAfter = adv.cursor
+      }
+      return {
+        ok: true, ...meta, claims: claims.length,
+        extracted: r.records.length, dropped: r.dropped.length,
+        droppedItems: r.dropped.slice(0, 20),
+        written: w.accepted, rejected: w.rejected, skipped: w.skipped, dueIds: w.dueIds,
+        usage: r.usage, batches: r.batches,
+        cursorAfter,
+      }
+    },
+  })
+
   // ── 守卫自检：用「实际注册名」校验，不能再拿常量比常量
   const surface = checkToolSurface(registeredNames)
   if (!surface.ok) {
@@ -556,6 +789,10 @@ export function apply(ctx, config) {
       return rebuildAfterMove({ ...opts, dataRoot: dataRoot() })
     },
     claimHardRollbackClaims: (opts = {}) => rollbackMoveClaims({ ...opts, dataRoot: dataRoot() }),
+    // ── 主动提醒（v1.1）：给镜台注入层用的只读/记账服务 ──
+    dueList: (opts = {}) => listDue({ ...opts, dataRoot: dataRoot() }),
+    dueCandidates: (opts = {}) => dueCandidates({ ...opts, dataRoot: dataRoot() }),
+    dueRecordRemind: (opts = {}) => recordRemind({ ...opts, dataRoot: dataRoot() }),
   }
   if (typeof ctx.provide === 'function') {
     disposers.push(ctx.provide('jianmuYear', service))
@@ -711,7 +948,7 @@ export function apply(ctx, config) {
     const cfg = liveCfg()
     const state = {
       running: true, trigger, personaId, scope, startedAt: Date.now(),
-      rounds: 0, last: null, error: null, tokens: 0,
+      rounds: 0, last: null, error: null, tokens: 0, claimsTotal: 0,
     }
     uiRun = state
     try {
@@ -726,6 +963,7 @@ export function apply(ctx, config) {
         state.last = { ok: r.ok, code: r.code || null, wrote: r.wrote || null, remaining: r.selection?.remaining ?? null }
         const used = Number(r.wrote?.tokens?.prompt || 0) + Number(r.wrote?.tokens?.output || 0)
         state.tokens += used
+        state.claimsTotal += Number(r.wrote?.claims || 0)
         if (trigger === 'auto') addTokens(personaId, used)
         if (r.code === 'NOTHING_TO_DO') break
         if (!r.ok) {
@@ -784,6 +1022,145 @@ export function apply(ctx, config) {
     autoState.timer = t
   }
 
+  // ── 主动提醒自动抽取（v1.1 · D1）────────────────────────────────────
+  // 与消化共用同一条选材口径（selectClaimsByCursor），但预算 / 节流 / 并发标志
+  // 全部独立：due 抽不出来不该影响消化，反过来也一样。
+  const dueState = {
+    running: false,
+    lastTickAt: null,
+    last: null,
+    lastError: null,
+    day: null,
+    tokensByPersona: {},
+    lastRunAtByPersona: {},
+  }
+
+  const addDueTokens = (pid, n) => {
+    const day = today()
+    if (dueState.day !== day) { dueState.day = day; dueState.tokensByPersona = {} }
+    if (!Number.isFinite(n) || n <= 0) return
+    dueState.tokensByPersona[pid] = (dueState.tokensByPersona[pid] || 0) + n
+  }
+  const overDueDailyBudget = (pid, cfg) => {
+    const day = today()
+    if (dueState.day !== day) { dueState.day = day; dueState.tokensByPersona = {} }
+    const cap = Number(cfg.autoDueDailyTokenBudget) || 0
+    if (!(cap > 0)) return false
+    return (dueState.tokensByPersona[pid] || 0) >= cap
+  }
+
+  /** 只写元数据（personaId / claims / extracted / written / tokens / reason / 游标前后） */
+  const dueAutoLog = async (pid, row) => {
+    try {
+      const dir = join(yearDir(dataRoot(), pid), '_logs')
+      const f = join(dir, 'due-auto.jsonl')
+      assertYearWrite(dataRoot(), pid, f)
+      await appendJsonl(f, [{ at: new Date().toISOString(), personaId: pid, ...row }])
+    } catch (e) {
+      log(`due 自动抽取日志写失败（不影响抽取本身）：${e?.message || e}`)
+    }
+  }
+
+  /**
+   * 跑一次自动抽取。返回 {ok, ...}；失败只记日志、**不推进游标**。
+   * 并发闸用独立标志 dueState.running（不占 digest 的 autoState.running）。
+   */
+  const runAutoDue = async (pid, cfg, { reason = 'auto', triggeredClaims = 0 } = {}) => {
+    if (dueState.running) return { ok: false, code: 'DUE_ALREADY_RUNNING' }
+    const throttleMs = Math.max(0, Number(cfg.autoDueThrottleMinutes) || 0) * 60000
+    const lastAt = Number(dueState.lastRunAtByPersona[pid]) || 0
+    if (throttleMs > 0 && lastAt && Date.now() - lastAt < throttleMs) {
+      await dueAutoLog(pid, { reason: 'throttled', waitMs: throttleMs - (Date.now() - lastAt) })
+      return { ok: true, skipped: 'THROTTLED' }
+    }
+    if (overDueDailyBudget(pid, cfg)) {
+      await dueAutoLog(pid, { reason: 'DAILY_TOKEN_BUDGET', tokensToday: dueState.tokensByPersona[pid] || 0 })
+      return { ok: true, skipped: 'DAILY_TOKEN_BUDGET' }
+    }
+    const llm = getLlm()
+    if (!llm) {
+      dueState.lastError = { personaId: pid, code: 'LLM_UNAVAILABLE' }
+      return { ok: false, code: 'LLM_UNAVAILABLE' }
+    }
+    dueState.running = true
+    dueState.lastTickAt = Date.now()
+    const runId = `autodue-${Date.now().toString(36)}`
+    let cursorBefore = null
+    try {
+      const rc = await readClaims(dataRoot(), pid)
+      const all = sortClaimsByCreatedAt(
+        [...rc.latestByGroup.values()].filter((c) => !rc.supersededIds.has(c.claimId)),
+      )
+      if (!all.length) {
+        dueState.last = { personaId: pid, runId, skipped: 'NO_CLAIMS' }
+        await dueAutoLog(pid, { runId, reason: 'no-claims' })
+        return { ok: true, skipped: 'NO_CLAIMS' }
+      }
+      const cur = await readDueCursor({ dataRoot: dataRoot(), personaId: pid })
+      cursorBefore = cur.cursor
+      if (cur.corrupt) log(`due 游标损坏，已按「从头开始」处理（${pid}）：${cur.error?.message || cur.code}`)
+      const sel = selectClaimsByCursor({
+        claims: all, cursor: cur.cursor,
+        limit: Math.max(1, Number(cfg.autoDueMaxClaims) || 300),
+      })
+      if (!sel.claims.length) {
+        dueState.last = { personaId: pid, runId, skipped: 'NO_NEW_CLAIMS' }
+        await dueAutoLog(pid, { runId, reason: 'no-new-claims', pending: sel.pending, total: sel.total })
+        return { ok: true, skipped: 'NO_NEW_CLAIMS' }
+      }
+      const r = await extractDue({
+        llmCtx: llm, claims: sel.claims,
+        provider: cfg.llmProvider, model: cfg.llmModel,
+        maxTokens: cfg.maxOutputTokens, timeoutMs: cfg.timeoutMs,
+      })
+      const w = await appendDue({
+        dataRoot: dataRoot(), personaId: pid, records: r.records, runMeta: { runId },
+      })
+      const tokens = Number(r.usage?.promptTokens || 0) + Number(r.usage?.outputTokens || 0)
+      addDueTokens(pid, tokens)
+      const last = sel.claims[sel.claims.length - 1]
+      const adv = await writeDueCursor({
+        dataRoot: dataRoot(), personaId: pid,
+        lastCreatedAt: Number(last.createdAt) || 0,
+        lastClaimId: String(last.claimId),
+        lastRunId: runId,
+      })
+      dueState.last = {
+        personaId: pid, runId,
+        claims: sel.claims.length, extracted: r.records.length,
+        written: w.accepted, tokens,
+        pending: sel.pending, hasMore: sel.hasMore,
+      }
+      dueState.lastRunAtByPersona[pid] = Date.now()
+      dueState.lastError = null
+      await dueAutoLog(pid, {
+        runId, reason, triggeredClaims,
+        claims: sel.claims.length,
+        extracted: r.records.length,
+        written: w.accepted,
+        skippedExisting: w.skipped,
+        dropped: r.dropped.length,
+        tokens,
+        pending: sel.pending,
+        hasMore: sel.hasMore,
+        cursorBefore,
+        cursorAfter: adv.cursor,
+      })
+      return { ok: true, ...dueState.last }
+    } catch (e) {
+      // LLM / 写盘失败：游标不动，下次重试；绝不冒泡打断消化
+      dueState.lastError = {
+        personaId: pid, code: e?.code || 'AUTO_DUE_FAILED', message: String(e?.message || e),
+      }
+      log(`due 自动抽取失败（已捕获，游标未推进）：${e?.message || e}`)
+      await dueAutoLog(pid, { runId, reason: 'failed', error: dueState.lastError, cursorBefore })
+      return { ok: false, code: dueState.lastError.code }
+    } finally {
+      dueState.running = false
+      dueState.lastTickAt = Date.now()
+    }
+  }
+
   const tickAuto = async (reason) => {
     const cfg = liveCfg()
     if (!cfg.enabled || !cfg.autoDigest || !cfg.writeEnabled) { scheduleAuto(); return }
@@ -836,6 +1213,16 @@ export function apply(ctx, config) {
           endedAt: state.endedAt,
         }
         autoState.lastError = state.error ? { personaId: pid, code: state.error } : null
+        // v1.1 D1：消化完真写进新 claims 才触发 due 抽取（独立预算 / 6h 节流 / 独立并发闸）。
+        // 这里 await 而不 fire-and-forget：计划硬要求「下一轮消化前能收敛」，
+        // 且 await 一次 LLM 调用不阻塞宿主事件循环，只是让本轮 tick 多等一会儿。
+        if (cfg.autoDue && !state.error) {
+          const newClaims = Number(state.claimsTotal || 0)
+          if (newClaims >= Math.max(1, Number(cfg.autoDueMinClaims) || 1)) {
+            const dr = await runAutoDue(pid, cfg, { reason: 'after-digest', triggeredClaims: newClaims })
+            if (dr && dr.ok === false && dr.code) log(`due 自动抽取未完成：${pid} / ${dr.code}`)
+          }
+        }
       }
     } catch (e) {
       autoState.lastError = { code: e?.code || 'AUTO_DIGEST_FAILED', message: String(e?.message || e) }
@@ -863,6 +1250,40 @@ export function apply(ctx, config) {
       lastTickAt: autoState.lastTickAt,
       last: autoState.last,
       lastError: autoState.lastError,
+      due: {
+        enabled: Boolean(cfg.enabled && cfg.autoDue && cfg.writeEnabled),
+        maxClaims: cfg.autoDueMaxClaims,
+        throttleMinutes: cfg.autoDueThrottleMinutes,
+        dailyTokenBudget: cfg.autoDueDailyTokenBudget,
+        minClaims: cfg.autoDueMinClaims,
+        tokensToday: dueState.tokensByPersona,
+        running: dueState.running,
+        lastTickAt: dueState.lastTickAt,
+        last: dueState.last,
+        lastError: dueState.lastError,
+      },
+    }
+  }
+
+  /** GET /settings 的返回：只暴露 UI 能安全展示的字段 + 可写白名单 + revision */
+  const settingsInfo = () => {
+    const sr = settingsRow()
+    const cfg = liveCfg()
+    return {
+      ok: true,
+      revision: sr ? sr.revision : null,
+      writable: ['autoDigest', 'autoDue'],
+      values: {
+        autoDigest: cfg.autoDigest !== false,
+        autoDue: cfg.autoDue === true,
+        autoDigestMinute: cfg.autoDigestMinute,
+        autoDigestIntervalMinutes: cfg.autoDigestIntervalMinutes,
+        autoDigestDailyTokenBudget: cfg.autoDigestDailyTokenBudget,
+        autoDueMaxClaims: cfg.autoDueMaxClaims,
+        autoDueThrottleMinutes: cfg.autoDueThrottleMinutes,
+        autoDueDailyTokenBudget: cfg.autoDueDailyTokenBudget,
+      },
+      auto: autoInfo(),
     }
   }
 
@@ -908,6 +1329,85 @@ export function apply(ctx, config) {
             return sendJson(res, 400, { ok: false, code: parsed.code, error: { code: parsed.code, message: parsed.code === 'BAD_JSON' ? '请求体不是合法 JSON 对象' : '请求体不可用' } })
           }
           const body = parsed.body
+
+          // ── POST /due/state：手工改提醒状态（D2 · B1）───────────────
+          if (sub === '/due/state') {
+            const pid = String(body.personaId || '').trim()
+            if (!pid) return sendJson(res, 400, { ok: false, code: 'PERSONA_REQUIRED', error: { code: 'PERSONA_REQUIRED', message: '写动作必须显式传 personaId' } })
+            if (pid !== PERSONA_UNASSIGNED && !isSafePersonaId(pid)) {
+              return sendJson(res, 400, { ok: false, code: 'BAD_PERSONA_ID', error: { code: 'BAD_PERSONA_ID', message: `personaId 非法：${pid}` } })
+            }
+            if (liveCfg().writeEnabled === false) {
+              return sendJson(res, 403, { ok: false, code: 'WRITE_DISABLED', error: { code: 'WRITE_DISABLED', message: '年轮写动作在设置里已关闭' } })
+            }
+            const status = String(body.status || '')
+            if (!['open', 'acknowledged', 'done', 'canceled', 'snoozed'].includes(status)) {
+              return sendJson(res, 400, { ok: false, code: 'DUE_STATE_INVALID', error: { code: 'DUE_STATE_INVALID', message: `非法状态：${status}` } })
+            }
+            try {
+              const r = await setDueState({
+                dataRoot: dataRoot(), personaId: pid,
+                dueId: String(body.dueId || ''), status,
+                note: body.note ? String(body.note) : undefined,
+                snoozedUntil: body.snoozedUntil ? String(body.snoozedUntil) : undefined,
+                actor: 'ui',
+              })
+              return sendJson(res, 200, r)
+            } catch (e) {
+              return sendJson(res, e?.code === 'DUE_NOT_FOUND' ? 404 : 400, {
+                ok: false, code: e?.code || 'DUE_STATE_FAILED', error: toErrInfo(e),
+              })
+            }
+          }
+
+          // ── POST /settings：一键暂停/恢复自动消化与自动抽取（D2 · B3）──
+          if (sub === '/settings') {
+            if (body.confirm !== true) {
+              return sendJson(res, 400, { ok: false, code: 'CONFIRM_REQUIRED', error: { code: 'CONFIRM_REQUIRED', message: '写设置需要 confirm: true（服务端不信 UI）' } })
+            }
+            const patchIn = body.patch && typeof body.patch === 'object' && !Array.isArray(body.patch) ? body.patch : {}
+            const writable = ['autoDigest', 'autoDue']
+            const unknown = Object.keys(patchIn).filter((k) => !writable.includes(k))
+            if (unknown.length) {
+              return sendJson(res, 400, { ok: false, code: 'BAD_ARGS', error: { code: 'BAD_ARGS', message: `不认识的字段：${unknown.join('、')}（可用：${writable.join('、')}）` } })
+            }
+            const clean = {}
+            for (const k of writable) {
+              if (!(k in patchIn)) continue
+              if (typeof patchIn[k] !== 'boolean') {
+                return sendJson(res, 400, { ok: false, code: 'BAD_ARGS', error: { code: 'BAD_ARGS', message: `${k} 必须是布尔` } })
+              }
+              clean[k] = patchIn[k]
+            }
+            if (!Object.keys(clean).length) {
+              return sendJson(res, 400, { ok: false, code: 'BAD_ARGS', error: { code: 'BAD_ARGS', message: `patch 为空（可用：${writable.join('、')}）` } })
+            }
+            const sr = settingsRow()
+            if (!sr) {
+              return sendJson(res, 503, { ok: false, code: 'SETTINGS_UNAVAILABLE', error: { code: 'SETTINGS_UNAVAILABLE', message: '宿主没有可写的设置服务：请手工改 profile 的 cordis.patch.yml' } })
+            }
+            if (typeof sr.service.update !== 'function') {
+              return sendJson(res, 503, { ok: false, code: 'SETTINGS_UNAVAILABLE', error: { code: 'SETTINGS_UNAVAILABLE', message: '设置服务不支持写入（版本过旧）：请手工改 cordis.patch.yml' } })
+            }
+            try {
+              await sr.service.update(sr.row.ns || name, clean, body.expectedRevision)
+            } catch (e) {
+              const code = String(e?.code || e?.name || 'SETTINGS_WRITE_FAILED')
+              if (code === 'SETTINGS_CONFLICT' || /changed since it was read/.test(String(e?.message || ''))) {
+                return sendJson(res, 409, {
+                  ok: false, code: 'STALE_SETTINGS',
+                  error: { code: 'STALE_SETTINGS', message: '设置被人改过了（revision 变了）：已刷新，请重新保存' },
+                  actualRevision: e?.actual ?? null,
+                })
+              }
+              return sendJson(res, 500, { ok: false, code, error: { code, message: String(e?.message || e).slice(0, 300) } })
+            }
+            // 开关当场生效：重排自动消化定时器（不用重启）
+            try { scheduleAuto() } catch { /* 重排失败不影响写入结果 */ }
+            log(`自动消化/抽取开关已更新：${JSON.stringify(clean)}`)
+            return sendJson(res, 200, settingsInfo())
+          }
+
           if (sub !== '/run') {
             return sendJson(res, 404, { ok: false, code: 'NOT_FOUND', error: { code: 'NOT_FOUND', message: `未知写端点：${sub}` } })
           }
@@ -961,6 +1461,9 @@ export function apply(ctx, config) {
           const probe = await statusProbe(query)
           return sendJson(res, probe.status, probe.body)
         }
+        // D2 · B3：一键暂停的读端（不需要 persona）
+        if (sub === '/settings') return sendJson(res, 200, settingsInfo())
+
 
         const who = await resolveRoutePersona(query)
         if (!who.ok) return sendJson(res, who.status, who.body)
@@ -992,6 +1495,18 @@ export function apply(ctx, config) {
           }))
         }
         if (sub === '/verify') return sendJson(res, 200, await apiVerify({ dataRoot: dataRoot(), personaId: pid }))
+        // D2 · B1：年轮「提醒」列表（只读）
+        if (sub === '/due/stats') return sendJson(res, 200, await dueStats({ dataRoot: dataRoot(), personaId: pid }))
+        if (sub === '/due') {
+          return sendJson(res, 200, await listDue({
+            dataRoot: dataRoot(), personaId: pid,
+            status: query.status || undefined,
+            dueDateFrom: query.dueDateFrom || undefined,
+            dueDateTo: query.dueDateTo || undefined,
+            limit: Number(query.limit) || 50,
+            includeAll: query.includeAll === '1' || query.includeAll === 'true',
+          }))
+        }
         return sendJson(res, 404, { ok: false, code: 'NOT_FOUND', error: { code: 'NOT_FOUND', message: `未知只读端点：${sub}` } })
       } catch (e) {
         return sendJson(res, 500, { ok: false, code: e.code || 'API_FAILED', error: toErrInfo(e) })

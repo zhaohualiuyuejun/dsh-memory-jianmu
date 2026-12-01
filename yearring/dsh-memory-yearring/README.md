@@ -2,7 +2,7 @@
 
 > 从原话里提炼**带原话锚点**的 claim，并拼成 topic 正文。
 > 不改原文、不改人格、不注入；**v0.2.0 起默认开启插件内自动消化**（有每日 token 安全阀，不需要任务看板/系统计划任务）。
-> 版本 `0.4.5` · 契约 `contractVersion = 1`。
+> 版本 `0.5.3` · 契约 `contractVersion = 1`。
 >
 > **检索成绩里本层的份额（别误读）**：2026-11-10 联合卷的 `+5.3pp`（E@5 73.7% → 79.0%）来自
 > **熏习 + 年轮**的跨层整理；`73.7%` 这个起点已经包含「寻枝 A2 摘要索引 + bge 重排」，
@@ -127,7 +127,20 @@ jianmu_year_run    { confirm: true }              # ② 再真跑（会调用模
 jianmu_year_rebuild{ confirm: true }              # 从 claims 重建正文（0 LLM）
 jianmu_year_verify { personaId? }                 # 锚点有效性等
 jianmu_year_export { outFile? }                   # 导出 JSON 包
+jianmu_year_due_list   { status?, dueDateFrom?, dueDateTo?, limit? }   # 主动提醒·列表（只读）
+jianmu_year_due_stats  { personaId? }             # 主动提醒·状态（只读）
+jianmu_year_due_import { records, dryRun: true }  # 主动提醒·导入：先预览
+jianmu_year_due_import { records, dryRun: false, confirm: true }       # 真写
+jianmu_year_due_set_state { dueId, status, note? }# open/acknowledged/done/canceled/snoozed
+jianmu_year_due_run    { dryRun: true }           # 主动提醒·抽取：先看预估
+jianmu_year_due_run    { dryRun: false, confirm: true }                # 真跑（会调用模型）
 ```
+
+> **主动提醒（due）**：v1.1 新子域（2026-11-21 起；当前 **v0.5.3**）。数据在 `year/<personaId>/due/due.jsonl`（append-only，状态变更也不物理删）；`owner` 缺失整条拒收；日期由 `lib/due-date.mjs` 确定性解析（不让模型算）。工具名受年轮前缀约束，实际是 `jianmu_year_due_*`（设计稿写的 `jianmu_due_*` 过不了 `guards.checkToolName`）。**默认 dryRun；`jianmu_year_due_run` 默认取最近 200 条 claims（`order=oldest` 可回溯），重复抽取不会复活已处理项。** 注入层已实现（镜台 `jianmu:due` 第三段，`dueRecall` 默认关、默认只对 lab 工作区；到期窗口=昨天~明天）。
+>
+> 0.5.2 修：`anchor.t` 是毫秒时间戳，旧解析器判 `bad-base` ⇒ 真实 claims 的 due 日期全部作废；UTC `Z` 串还会差一天。现按本机时区归一（带 `±hh:mm` 按文中日期）。
+>
+> 0.5.3（v1.1）：**自动抽取 + 游标 + snooze 复活 + 提醒面板**。`due_run` 改按游标 `(createdAt, claimId)` 只处理新 claims（成功才推进，失败不动；坏游标当不存在）；`autoDue` 开时每轮消化写完 claims 自动抽一次（默认关、6h 节流、独立日 token 预算、独立并发闸）；`snoozed` 项到期**真的复活**（旧版被 `status='open'` 过滤掉，属死代码）；claim 新增可选 `ws`（按锚点块推导，供交接卡按工作区隔离）；年轮「提醒」面板可列 open/overdue/done/snoozed 并手工改状态。
 
 `scope` 支持 `all` / `session:<id>` / `last:<n>d` / `since:<ms|ISO>` / `ws:<子串>`。
 默认增量：已处理过的块不会重复花钱；要重跑用 `force=true`。

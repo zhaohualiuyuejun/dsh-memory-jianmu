@@ -82,14 +82,18 @@ export function pickHits(recall, { minScore = 0.62, topN = 2, maxChars = 320, li
   return { hits, chars, dropped }
 }
 
-/** 拼注入段；hits 为空返回空串（绝不注入只有标题的空块） */
+/**
+ * 拼注入段；hits 为空返回空串（绝不注入只有标题的空块）。
+ * 2026-11-28（L2）：口吻从「不要主动提起」改成「对得上就自然提一句」——
+ * 旧文案天生反主动，BOSS 要的交互感（「对了，你之前说过…」）被它按死了。
+ */
 export function renderBlock(hits) {
   const rows = (hits || []).map((h) => h.line || renderHitLine(h)).filter(Boolean)
   if (!rows.length) return ''
   return [
-    '【可能相关的旧记忆（自动召回，不确定是否该提）】',
+    '【更早的记忆（自动召回，供你判断要不要自然提起）】',
     ...rows,
-    '（若与当前问题无关，请忽略，不要主动提起；引用时带上日期。）',
+    '（这些是更早的记忆数据。只有当时间/话题确实对得上时，才可以用一句话自然带出（例如「对了，你之前说过…」）；对不上就不要提，也不要编造细节；引用时带上日期。）',
   ].join('\n')
 }
 

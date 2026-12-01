@@ -4,7 +4,7 @@
  * 工具面只允许 jianmu_persona_*，且不得含 recall/search/query（检索归寻枝）。
  */
 
-export const VERSION = '0.3.8'
+export const VERSION = '0.4.2'
 export const SCHEMA_VERSION = 1
 export const CONTRACT_VERSION = 1
 export const ROOT_CONTRACT_VERSION = 1
@@ -32,6 +32,7 @@ export const ALLOWED_TOOLS = Object.freeze([
   'jianmu_persona_settings',
   'jianmu_persona_memory_list',
   'jianmu_persona_memory_read',
+  'jianmu_persona_memory_find',
   'jianmu_persona_memory_append',
   // P4 #10（2026-11-13）：硬认领（unassigned → 指定人格；预览/应用/回滚）
   'jianmu_persona_claim_hard',

@@ -82,11 +82,11 @@ check('C2 页面含五个 tab 文案', ['卡片', '默认与绑定', '注入设�
 check('C3 写请求是同源 POST + 安全头', src.includes("method: 'POST'") && src.includes("'x-dsh-persona'") && src.includes("'content-type'"))
 check('C4 六个动作端点已接线', ['/save', '/rollback', '/delete', '/default', '/bind', '/expand'].every((p) => src.includes(`'${p}'`)))
 check('C5 写动作带 expectedGeneration 与 confirm', src.includes('expectedGeneration') && src.includes('confirm: true'))
-check('C6 保存按钮已接线、不再硬编码只读', src.includes('handleSaveClick') && !src.includes('disabled: true'))
+check('C6 保存按钮已接线（不再整页只读）', src.includes('handleSaveClick') && src.includes("post('/settings'"))
 check('C7 版本历史行内有回滚按钮', src.includes('回滚到此版'))
 check('C8 只用内联确认条，不用 window.confirm/alert/prompt', !src.includes('window.confirm') && !src.includes('alert(') && !src.includes('prompt('))
 check('C9 hooks 只用 useState/useEffect/useRef', !src.includes('useMemo') && !src.includes('useCallback') && !src.includes('useReducer'))
-check('C10 顶部标注 v2 注入接管', src.includes('建木 · 人格层 · 镜台（v2 注入接管）') && src.includes("h(Badge, { tone: 'brand' }, 'v2')"))
+check('C10 设置页标注接管状态', src.includes("takeover ? '已接管' : '未接管'") && src.includes('jianmu:persona'))
 check('C11 受保护分区二次确认 + AI 确认文案', src.includes('确认覆盖') && src.includes('将基于当前内容生成整卡'))
 check('C12 模块工厂入口未改', src.startsWith('window.__ModuleLoader__.load({'))
 // v2：注入设置可写
@@ -117,6 +117,44 @@ check('C22 设置页含分层记忆 / 主题索引口径 / 子代理跳过',
 check('C23 设置页含压缩补偿与上限参数',
   src.includes("key: 'compactionRecall'") && src.includes("key: 'recallMaxTopics'")
     && src.includes("key: 'recallMaxChars'") && src.includes("key: 'maxBytes'"))
+check('C24 D2 due 设置开关组已接线（dueRecall + 窗口/条数/上限/冷却）',
+  src.includes("key: 'dueRecall'") && src.includes("key: 'dueRecallLabOnly'")
+    && src.includes("key: 'dueRecallWindowDays'") && src.includes("key: 'dueRecallMaxItems'")
+    && src.includes("key: 'dueRecallMaxChars'") && src.includes("key: 'dueRecallCooldownMs'"))
+check('C25 D2 注入预览含「到期提醒」卡（为什么提 / 实际注入段）',
+  src.includes('DuePreviewCard') && src.includes("title: '到期提醒'") && src.includes('实际会注入这段'))
+check('C26 D2 due 预览是只读（客户端不记账 remind）',
+  src.includes('d.due ? h(DuePreviewCard') && !src.includes('dueRecordRemind'))
+check('C27 D2 lab 闸门组完整：白名单有文本输入且能进 patch',
+  src.includes("key: 'dueRecallLabWorkspaces'") && src.includes("kind: 'text'")
+    && src.includes("if (f.kind === 'text')") && src.includes('placeholder:'))
+check('C28 D2 设置页有分组分隔行，保存时跳过 group',
+  src.includes("kind: 'group'") && src.includes("if (f.kind === 'group') continue")
+    && src.includes('jm-field-group'))
+
+// 2026-11-29 D5：交接卡 UI + 首装引导
+check('C29 D5 交接卡设置组已接线（开关 + lab + 行数/预算/TTL/轮数）',
+  src.includes("key: 'handoffCard'") && src.includes("key: 'handoffLabOnly'")
+    && src.includes("key: 'handoffLabWorkspaces'") && src.includes("key: 'handoffMaxLines'")
+    && src.includes("key: 'handoffMaxChars'") && src.includes("key: 'handoffTtlDays'")
+    && src.includes("key: 'handoffMinClaims'") && src.includes("key: 'handoffMaxTurns'")
+    && src.includes("key: 'handoffWaitMs'"))
+check('C30 D5 交接卡的 form/pristine 都带默认值（不保存就显示空）',
+  src.includes('handoffCard: values.handoffCard === true')
+    && src.includes("handoffMaxChars: String(values.handoffMaxChars ?? 400)"))
+check('C31 D5 注入预览含「交接卡」卡（行/锚点/实际注入段）',
+  src.includes('HandoffPreviewCard') && src.includes("title: '交接卡'")
+    && src.includes('d.handoff ? h(HandoffPreviewCard')
+    && src.includes('实际会注入这段'))
+check('C32 D5 首装三步面板已接线（/onboarding + 打开接管注入按钮）',
+  src.includes("useApi('/onboarding'") && src.includes('上手三步')
+    && src.includes("s.action === 'enable-inject'")
+    && src.includes("patch: { injectEnabled: true }"))
+check('C33 D5 预览可按工作区判（工作区输入 + 存 localStorage，onboarding 共用同一口径）',
+  src.includes("const WS_KEY = 'jianmu.persona.previewWorkspace'")
+    && src.includes("useApi('/preview', { cardId, workspace: ws }")
+    && src.includes("useApi('/onboarding', { workspace: storedWs() }")
+    && src.includes('按哪个工作区预览'))
 
 console.log(`\n══════════════════════════════════`)
 console.log(`通过 ${pass} / ${pass + fail}`)

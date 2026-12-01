@@ -137,7 +137,7 @@ export function validateSettingsPatch(patch) {
     if (key === 'archiveDir') {
       // 归档目录必须是绝对路径（Windows 盘符或 POSIX 根）；留空 = 不归档、只保留最近 N 份
       if (s && !/^[A-Za-z]:[\\/]/.test(s) && !/^\//.test(s)) {
-        return { ok: false, code: 'BAD_SETTING_VALUE', message: 'archiveDir 必须是绝对路径（如 H:\\deepseek\\jianmu-archive；留空 = 只保留最近 2 份）' }
+        return { ok: false, code: 'BAD_SETTING_VALUE', message: 'archiveDir 必须是绝对路径（如 D:\\jianmu-archive；留空 = 只保留最近 2 份）' }
       }
       out[key] = s
       continue
@@ -176,6 +176,64 @@ export function publicSettings({ cfg, revision, writable, embed, dataRoot, dataR
       note: '建议放别的盘：备份/回退快照移到这里，C 盘只留正在用的数据；留空 = 只保留最近 2 份并自动清理更旧的',
     },
     writableFields: [...SETTINGS_WRITABLE],
+  }
+}
+
+/**
+ * 缺向量汇总（P0-2 首导入提示，2026-11-30 / 1.1 D6）：
+ * 输入 statusAll() 的返回，输出「要不要提示 + 每人补多少块 + 估算费用」。
+ * 纯函数：不读盘、不调模型，单测直接喂对象。
+ * @param {object} all statusAll() 形状：{ scopes: { <personaId>: { chunks, vectors:{missing} } } }
+ * @param {{pricePerM?:number, tokensPerChunk?:number}} [opts] 嵌入计价口径（默认 ¥0.5/百万 token、60 token/块）
+ */
+export function missingVectorSummary(all, { pricePerM = 0.5, tokensPerChunk = 60 } = {}) {
+  const rows = []
+  let totalMissing = 0
+  let totalChunks = 0
+  for (const [personaId, st] of Object.entries(all?.scopes || {})) {
+    const missing = Math.max(0, Number(st?.vectors?.missing) || 0)
+    if (!missing) continue
+    const chunks = Math.max(0, Number(st?.chunks) || 0)
+    const estTokens = Math.round(chunks * tokensPerChunk)
+    rows.push({
+      personaId,
+      missing,
+      chunks,
+      estTokens,
+      estYuan: Number((estTokens / 1e6 * pricePerM).toFixed(3)),
+      note: 'full 重嵌按该人格全部块计价（不是只补缺块）',
+    })
+    totalMissing += missing
+    totalChunks += chunks
+  }
+  rows.sort((a, b) => b.missing - a.missing)
+  return {
+    ok: true,
+    totalMissing,
+    totalChunks,
+    personas: rows,
+    hint: totalMissing
+      ? `有 ${totalMissing} 块没有向量：已存下但检索看不见。点「补向量」重嵌（走嵌入接口，按量计费）`
+      : null,
+  }
+}
+
+/**
+ * 导完的「补向量」提示（P0-2）：首导入是文本-only，写入后要把下一步说清楚。
+ * @returns {object|null} written<=0 时返回 null（没写东西就别提示）
+ */
+export function reembedAdvice(opts = {}) {
+  const { written = 0, personas = [], dataRoot = '' } = opts || {}
+  const n = Number(written) || 0
+  if (n <= 0) return null
+  const pids = (Array.isArray(personas) ? personas : []).filter(Boolean)
+  return {
+    needed: true,
+    missing: n,
+    endpoint: 'POST /api/memory-store/reembed',
+    ui: '根藏页面「补向量」按钮',
+    cli: `node tools/repair-vectors.mjs --data-root "${dataRoot}" --mode full --apply --persona ${pids.join(',') || 'all'}`,
+    message: `已写入 ${n} 块，但没有向量（检索看不见）。到根藏页面点「补向量」，或调 POST /api/memory-store/reembed（会调嵌入接口、按量计费）`,
   }
 }
 

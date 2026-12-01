@@ -5,8 +5,10 @@ window.__ModuleLoader__.load({
     const h = React.createElement
     const API = '/api/persona'
     // UI 显示的插件版本：与 package.json 一致（发布检查会强制核对，别再写 v1a/v2）
-    const PLUGIN_VERSION = '0.3.8'
+    const PLUGIN_VERSION = '0.4.2'
     const CARD_KEY = 'jianmu.persona.cardId'
+    // 预览/上手三步用同一个「工作区」口径：留空 = 默认卡（没有默认卡时预览会说明）
+    const WS_KEY = 'jianmu.persona.previewWorkspace'
 
     // ── helpers ────────────────────────────────────────────────────────────
     function qs(params) {
@@ -77,6 +79,12 @@ window.__ModuleLoader__.load({
     }
     function saveCard(cardId) {
       try { if (cardId) localStorage.setItem(CARD_KEY, cardId) } catch { /* ignore */ }
+    }
+    function storedWs() {
+      try { return localStorage.getItem(WS_KEY) || '' } catch { return '' }
+    }
+    function saveWs(ws) {
+      try { localStorage.setItem(WS_KEY, String(ws || '')) } catch { /* ignore */ }
     }
 
     // ── write helpers（POST 动作 API）─────────────────────────────────────
@@ -1012,7 +1020,7 @@ window.__ModuleLoader__.load({
       { key: 'injectPersonaOrder', label: 'persona 段排序', kind: 'number', step: 0.1, min: -100, max: 100, unit: '', hint: '数字越小越靠前；改这个需要重启' },
       { key: 'injectMemoryOrder', label: 'memory 段排序', kind: 'number', step: 0.1, min: -100, max: 100, unit: '', hint: '默认 0.5（人格在前、记忆在后）；改这个需要重启' },
       { key: 'memoryLayered', label: '分层记忆（core + 主题索引）', kind: 'bool', hint: '关掉后只注入 core.md；开启则 core + 主题索引' },
-      { key: 'memoryIndexMode', label: '主题索引口径', kind: 'enum', options: [['all', '全量索引'], ['recall', '仅召回'], ['off', '关闭']], hint: '仅召回模式镜台尚未实现检索，会退化为全量说明' },
+      { key: 'memoryIndexMode', label: '主题索引口径', kind: 'enum', options: [['all', '全量索引'], ['recall', '只注一行指路'], ['off', '关闭（按需检索）']], hint: 'off = 不注索引，靠每轮预取 + memory_list/memory_find 按需取；recall = 只注一行指路；all = 旧行为（每轮全量）' },
       { key: 'subagentSkip', label: '子代理会话跳过注入', kind: 'bool', hint: '开启后 DSH 委派的子会话（origin: subagent）不再收到人格/记忆两段' },
       { key: 'compactionRecall', label: '压缩后补偿已查阅主题', kind: 'bool', hint: '会话被压缩后，下一次注入附上本会话读过主题的 key/摘要（不注入正文）' },
       { key: 'recallMaxTopics', label: '每组召回主题上限', kind: 'number', step: 1, min: 1, max: 20, unit: '条', hint: '压缩补偿最多列几个主题（1–20）' },
@@ -1020,8 +1028,87 @@ window.__ModuleLoader__.load({
       { key: 'maxBytes', label: '记忆文件大小上限', kind: 'number', step: 1024, min: 1024, max: 10485760, unit: '字节', hint: '单个记忆文件上限；memory_append 超过即拒绝，提示先精简合并' },
       // P2 / P2.5（2026-11-13 T2.5）：以前只有 agent 工具能改，UI 里找不到
       { key: 'autoRecall', label: '自动召回（默认关）', kind: 'bool', hint: '每回合按线索判断是否去寻枝预取旧记忆；默认关、只对 lab 生效。不确定就保持关' },
+      // 2026-11-28 L2：每轮主动检索 + 跨天去重（BOSS 要的「主动提起旧事」）
+      { key: 'autoRecallEveryTurn', label: '每轮都查（L2 主动检索）', kind: 'bool', hint: '跳过「上次/之前/记得」线索词门槛，每轮都去寻枝检索旧记忆；配合下面的 7 天去重，同一段不会反复提。默认关' },
+      { key: 'autoRecallSeenTtlHours', label: '同一条旧记忆不重复提', kind: 'number', step: 24, min: 1, max: 720, unit: '小时', hint: '默认 168 = 7 天；改这个要重启（去重表在启动时建）' },
       { key: 'conflictCard', label: '冲突卡（默认关）', kind: 'bool', hint: '有未裁决矛盾时注入 ≤2 条 / ≤300 字的「两说并存」提示；默认关。它不是页面，没冲突时不会出现' },
+      // E3（2026-11-26）：主题索引按需化后，预取是主要入口；UI 必须能看见/调
+      { key: 'topicPrefetch', label: '主题自动预取（默认开）', kind: 'bool', hint: '每轮按话题检索主题描述，命中才附 ≤N 字；独立预算，不占记忆段上限' },
+      { key: 'topicPrefetchMinScore', label: '预取相关度下限', kind: 'number', step: 0.01, min: 0.2, max: 0.95, unit: '', hint: '默认 0.55；调低更积极、也更容易提无关主题' },
+      { key: 'topicPrefetchTopN', label: '预取最多几条', kind: 'number', step: 1, min: 1, max: 5, unit: '条', hint: '默认 2' },
+      { key: 'topicPrefetchMaxChars', label: '预取块字符上限', kind: 'number', step: 10, min: 60, max: 800, unit: '字', hint: '默认 150（含头尾）；独立预算，不占记忆段上限' },
+      { key: 'topicPrefetchWaitMs', label: '预取最多等多久', kind: 'number', step: 50, min: 0, max: 3000, unit: 'ms', hint: '默认 900；0 = 不等（首步通常拿不到）' },
+      { key: 'topicIndexEnabled', label: '主题向量索引', kind: 'bool', hint: '关掉后预取与语义检索降级为本地词法（零网络）' },
+      // 2026-11-28 D2：主动提醒（due）开关组 —— 与年轮「提醒」页配对
+      { kind: 'group', key: 'grp-due', label: '主动提醒 · lab 闸门', hint: '这一组管「对话里会不会自动冒出到期提醒」；年轮「提醒」面板不受这里影响，照常列全部、照常改状态。' },
+      { key: 'dueRecall', label: '到期提醒注入（默认关）', kind: 'bool', hint: '把「将来要做的事」作为独立一段注入（到期/承诺/借还/约定）。独立预算，不占记忆段；开启前先确认当前工作区在下面白名单里' },
+      { key: 'dueRecallLabOnly', label: '只在 lab 工作区生效', kind: 'bool', hint: '默认开：只放行「路径含 tester/lab」或「命中下面白名单」的工作区，避免生产环境被误报骚扰' },
+      { key: 'dueRecallLabWorkspaces', label: 'lab 白名单（逗号分隔）', kind: 'text', placeholder: '例如 C:\\work\\alice, D:\\lab', hint: '这些工作区即使路径里没有 lab/tester 也放行；留空 = 只认路径规则。大小写不敏感，按子串匹配' },
+      { key: 'dueRecallWindowDays', label: '提醒窗口（天）', kind: 'number', step: 1, min: 1, max: 7, unit: '天', hint: '默认 1 = 昨天~明天；窗口越大越容易提前提醒' },
+      { key: 'dueRecallMaxItems', label: '每次最多提醒几条', kind: 'number', step: 1, min: 1, max: 5, unit: '条', hint: '默认 2；超出的按到期日/置信度取前 N' },
+      { key: 'dueRecallMaxChars', label: '提醒段字符上限', kind: 'number', step: 10, min: 60, max: 800, unit: '字', hint: '默认 300；独立预算，不占记忆段上限' },
+      { key: 'dueRecallCooldownMs', label: '同一条冷却', kind: 'number', step: 60000, min: 0, max: 604800000, unit: 'ms', hint: '默认 12 小时；冷却内不重复提醒同一条' },
+      // 2026-11-29 D5：交接卡（新对话自动接上上次会话）—— 后端 D4 已完成
+      { kind: 'group', key: 'grp-handoff', label: '交接卡 · 新对话接上上次', hint: '开新对话时，把「上次在做什么 / 没做完的 / 你明确说过的」作为独立一段线索注入。不做自由总结，每行都带锚点，默认关、只对 lab 生效。' },
+      { key: 'handoffCard', label: '交接卡注入（默认关）', kind: 'bool', hint: '只在会话前 1–2 轮注入；≤6 行、≤400 字，独立预算，不占记忆段上限' },
+      { key: 'handoffLabOnly', label: '只在 lab 工作区生效', kind: 'bool', hint: '默认开：只放行「路径含 tester/lab」或命中下面白名单的工作区' },
+      { key: 'handoffLabWorkspaces', label: 'lab 白名单（逗号分隔）', kind: 'text', placeholder: '留空 = 沿用自动召回的 lab 白名单', hint: '这些工作区放行交接卡；留空回落到 autoRecallLabWorkspaces / 路径规则' },
+      { key: 'handoffMaxLines', label: '最多几行', kind: 'number', step: 1, min: 3, max: 6, unit: '行', hint: '默认 6；传小于 3 会按 3 处理' },
+      { key: 'handoffMaxChars', label: '交接卡字符上限', kind: 'number', step: 20, min: 120, max: 800, unit: '字', hint: '默认 400；独立预算，不占记忆段' },
+      { key: 'handoffTtlDays', label: '有效天数', kind: 'number', step: 1, min: 1, max: 30, unit: '天', hint: '上次会话超过这么多天就不再交接（默认 7）' },
+      { key: 'handoffMinClaims', label: '上次会话最少几条', kind: 'number', step: 1, min: 1, max: 20, unit: '条', hint: '上个会话至少这么多条 claims 才值得交接（默认 3）' },
+      { key: 'handoffMaxTurns', label: '只在会话前几轮', kind: 'number', step: 1, min: 1, max: 2, unit: '轮', hint: '默认 2；第 3 轮起不再注入' },
+      { key: 'handoffWaitMs', label: '首轮最多等多久', kind: 'number', step: 50, min: 0, max: 3000, unit: 'ms', hint: '默认 300；0 = 完全不等（首步通常拿不到）' },
     ]
+
+    // ── D5 · E2：首装 3 步（① 配嵌入 ② 建索引 ③ 开注入）──────────────────
+    // 数据来自 /onboarding（只读：读 index_meta.json / chunks.jsonl 计数，不写配置、不触发重建）。
+    function OnboardingPanel({ rev, onRefresh }) {
+      // 与「注入预览」共用同一个工作区口径（localStorage 里那个），三步按它判
+      const api = useApi('/onboarding', { workspace: storedWs() }, true, rev)
+      const [busy, setBusy] = React.useState(false)
+      const [msg, setMsg] = React.useState(null)
+      const d = api.data || {}
+      if (api.loading && !api.data) return null
+      if (api.error) return null // 引导失败不挡设置页
+      const steps = d.steps || []
+      if (!steps.length) return null
+      const allDone = Number(d.todo || 0) === 0
+      const enableInject = async () => {
+        setBusy(true)
+        setMsg(null)
+        try {
+          const st = await getStatus()
+          await post('/settings', { patch: { injectEnabled: true }, expectedGeneration: st.generation, confirm: true })
+          setMsg({ tone: 'success', text: '已打开接管注入（当场生效，不用重启）' })
+          if (onRefresh) onRefresh()
+        } catch (e) {
+          setMsg({ tone: 'error', text: humanizeError(e), code: e.code })
+        } finally {
+          setBusy(false)
+        }
+      }
+      return h(Panel, {
+        title: '上手三步',
+        kicker: 'GETTING STARTED',
+        right: h('div', { className: 'jm-head-actions' },
+          h(Badge, { tone: allDone ? 'success' : 'warn' }, allDone ? '三步都就绪' : `${Number(d.done) || 0}/${Number(d.total) || 3} 已就绪`),
+          d.cardName ? h(Badge, { tone: 'idle' }, `卡：${d.cardName}`) : null),
+      },
+      h('div', { className: 'jm-muted', style: { marginBottom: '6px' } }, `装完建木按这三步走；判据 = 当前工作区「${storedWs() || '默认（未设置）'}」（在「注入预览」里可改）。只读检查，不会替你改配置。`),
+      h('div', { className: 'jm-seg-list' },
+        steps.map((s) => h('div', { key: s.id, className: 'jm-seg' },
+          h('div', { className: 'jm-seg-head' },
+            h('b', null, s.title),
+            h(Badge, { tone: s.status === 'ok' ? 'success' : 'warn' }, s.status === 'ok' ? '就绪' : '待办'),
+            s.action === 'enable-inject'
+              ? h('button', { className: 'jm-btn jm-btn-sm jm-btn-primary', type: 'button', disabled: busy, onClick: enableInject },
+                busy ? '处理中…' : '打开接管注入')
+              : null),
+          h('div', { className: 'jm-seg-reason' }, s.detail || ''),
+          h('div', { className: 'jm-footnote' }, s.hint || '')))),
+      msg ? h(Notice, { msg, onClose: () => setMsg(null) }) : null)
+    }
 
     function SettingsTab({ rev, onRefresh }) {
       // hooks 必须在任何 return 之前（否则 loading→loaded 会改变 hook 顺序）
@@ -1055,7 +1142,31 @@ window.__ModuleLoader__.load({
           recallMaxChars: String(values.recallMaxChars ?? 1600),
           maxBytes: String(values.maxBytes ?? 262144),
           autoRecall: values.autoRecall === true,
+          autoRecallEveryTurn: values.autoRecallEveryTurn === true,
+          autoRecallSeenTtlHours: String(values.autoRecallSeenTtlHours ?? 168),
           conflictCard: values.conflictCard === true,
+          topicPrefetch: values.topicPrefetch !== false,
+          topicPrefetchMinScore: String(values.topicPrefetchMinScore ?? 0.55),
+          topicPrefetchTopN: String(values.topicPrefetchTopN ?? 2),
+          topicPrefetchMaxChars: String(values.topicPrefetchMaxChars ?? 150),
+          topicPrefetchWaitMs: String(values.topicPrefetchWaitMs ?? 900),
+          topicIndexEnabled: values.topicIndexEnabled !== false,
+          dueRecall: values.dueRecall === true,
+          dueRecallLabOnly: values.dueRecallLabOnly !== false,
+          dueRecallLabWorkspaces: String(values.dueRecallLabWorkspaces ?? ''),
+          dueRecallWindowDays: String(values.dueRecallWindowDays ?? 1),
+          dueRecallMaxItems: String(values.dueRecallMaxItems ?? 2),
+          dueRecallMaxChars: String(values.dueRecallMaxChars ?? 300),
+          dueRecallCooldownMs: String(values.dueRecallCooldownMs ?? 43200000),
+          handoffCard: values.handoffCard === true,
+          handoffLabOnly: values.handoffLabOnly !== false,
+          handoffLabWorkspaces: String(values.handoffLabWorkspaces ?? ''),
+          handoffMaxLines: String(values.handoffMaxLines ?? 6),
+          handoffMaxChars: String(values.handoffMaxChars ?? 400),
+          handoffTtlDays: String(values.handoffTtlDays ?? 7),
+          handoffMinClaims: String(values.handoffMinClaims ?? 3),
+          handoffMaxTurns: String(values.handoffMaxTurns ?? 2),
+          handoffWaitMs: String(values.handoffWaitMs ?? 300),
         })
       }, [key0])
 
@@ -1077,7 +1188,31 @@ window.__ModuleLoader__.load({
         recallMaxChars: String(values.recallMaxChars ?? 1600),
         maxBytes: String(values.maxBytes ?? 262144),
         autoRecall: values.autoRecall === true,
+        autoRecallEveryTurn: values.autoRecallEveryTurn === true,
+        autoRecallSeenTtlHours: String(values.autoRecallSeenTtlHours ?? 168),
         conflictCard: values.conflictCard === true,
+        topicPrefetch: values.topicPrefetch !== false,
+        topicPrefetchMinScore: String(values.topicPrefetchMinScore ?? 0.55),
+        topicPrefetchTopN: String(values.topicPrefetchTopN ?? 2),
+        topicPrefetchMaxChars: String(values.topicPrefetchMaxChars ?? 150),
+        topicPrefetchWaitMs: String(values.topicPrefetchWaitMs ?? 900),
+        topicIndexEnabled: values.topicIndexEnabled !== false,
+        dueRecall: values.dueRecall === true,
+        dueRecallLabOnly: values.dueRecallLabOnly !== false,
+        dueRecallLabWorkspaces: String(values.dueRecallLabWorkspaces ?? ''),
+        dueRecallWindowDays: String(values.dueRecallWindowDays ?? 1),
+        dueRecallMaxItems: String(values.dueRecallMaxItems ?? 2),
+        dueRecallMaxChars: String(values.dueRecallMaxChars ?? 300),
+        dueRecallCooldownMs: String(values.dueRecallCooldownMs ?? 43200000),
+        handoffCard: values.handoffCard === true,
+        handoffLabOnly: values.handoffLabOnly !== false,
+        handoffLabWorkspaces: String(values.handoffLabWorkspaces ?? ''),
+        handoffMaxLines: String(values.handoffMaxLines ?? 6),
+        handoffMaxChars: String(values.handoffMaxChars ?? 400),
+        handoffTtlDays: String(values.handoffTtlDays ?? 7),
+        handoffMinClaims: String(values.handoffMinClaims ?? 3),
+        handoffMaxTurns: String(values.handoffMaxTurns ?? 2),
+        handoffWaitMs: String(values.handoffWaitMs ?? 300),
       }
       const cur = form || pristine
       const dirty = JSON.stringify(cur) !== JSON.stringify(pristine)
@@ -1088,6 +1223,13 @@ window.__ModuleLoader__.load({
         if (cur.injectEnabled !== pristine.injectEnabled) patch.injectEnabled = cur.injectEnabled
         if (cur.cardSource !== pristine.cardSource) patch.cardSource = cur.cardSource
         for (const f of SETTING_FIELDS) {
+          if (f.kind === 'group') continue
+          if (f.kind === 'text') {
+            const a = String(cur[f.key] ?? '')
+            const b = String(pristine[f.key] ?? '')
+            if (a !== b) patch[f.key] = a
+            continue
+          }
           if (f.kind === 'bool' || f.kind === 'enum') {
             if (cur[f.key] !== pristine[f.key]) patch[f.key] = cur[f.key]
             continue
@@ -1124,6 +1266,24 @@ window.__ModuleLoader__.load({
       }
 
       function fieldRow(f) {
+        if (f.kind === 'group') {
+          return h('div', { className: 'jm-field-group', key: f.key },
+            h('b', null, f.label),
+            f.hint ? h('span', { className: 'jm-muted' }, f.hint) : null)
+        }
+        if (f.kind === 'text') {
+          return h('label', { className: 'jm-field', key: f.key },
+            h('span', null, f.label),
+            h('input', {
+              className: 'jm-input',
+              type: 'text',
+              value: cur[f.key] ?? '',
+              placeholder: f.placeholder || '',
+              disabled: busy || !editable,
+              onChange: (e) => setForm({ ...cur, [f.key]: e.target.value }),
+            }),
+            h('span', { className: 'jm-muted jm-toggle-note' }, f.hint || ''))
+        }
         if (f.kind === 'bool') {
           return h('div', { className: 'jm-toggle-row', key: f.key },
             h('span', null, f.label),
@@ -1169,6 +1329,7 @@ window.__ModuleLoader__.load({
             ? '镜台已接管注入：人格段走 jianmu:persona，记忆段走 jianmu:memory。'
             : '镜台未接管：下面改的是镜台自己的设置，打开接管后才生效。',
           h('span', { className: 'jm-muted' }, `（值来源：${jm.settingsSource === 'registry' ? '镜台设置' : '启动配置'}${jm.settingsRevision ? `，第 ${jm.settingsRevision} 版` : ''}）`)),
+        h(OnboardingPanel, { rev, onRefresh }),
 
         h('div', { className: 'jm-grid' },
           h(Panel, {
@@ -1362,8 +1523,81 @@ window.__ModuleLoader__.load({
             msg ? h('span', { className: 'jm-warn-text' }, msg) : null)))
     }
 
+    // ── 到期提醒预览（D2 · B2）：为什么提 / 为什么没提 ────────────────────
+    // 只读展示：不进 prompt、不改冷却、不写日志（后端 previewDue 保证）。
+    function DuePreviewCard({ due }) {
+      if (!due) return null
+      const candidates = due.candidates || []
+      const cap = Number(due.maxChars) || 300
+      const winDays = Number(due.windowDays) || 1
+      const cdH = Math.round((Number(due.cooldownMs) || 0) / 3600000)
+      const headRight = h('div', { className: 'jm-head-actions' },
+        h(Badge, { tone: due.enabled ? 'success' : 'idle' }, due.enabled ? '开' : '关'),
+        due.enabled ? h(Badge, { tone: due.labAllowed ? 'success' : 'warn' }, due.labAllowed ? 'lab 放行' : 'lab 挡住') : null,
+        h(Badge, { tone: 'brand' }, `窗口 ${winDays} 天`),
+        h(Badge, { tone: 'idle' }, `注上限 ${cap} 字`),
+        h(Badge, { tone: 'idle' }, `冷却 ${cdH}h`))
+      const rows = candidates.map((c) => h('div', { key: c.dueId, className: 'jm-seg' },
+        h('div', { className: 'jm-seg-head' },
+          h('b', null, c.dueDate || '—'),
+          h(Badge, { tone: c.inCooldown ? 'warn' : 'success' }, c.inCooldown ? '冷却中·本轮不提' : '本轮可提'),
+          h('span', { className: 'jm-muted' }, c.title || ''),
+          h('span', { className: 'jm-muted' }, c.owner === 'assistant' ? '我答应过的' : c.owner === 'user' ? '你的事' : '')),
+        h('div', { className: 'jm-footnote' },
+          [c.kind || '', c.confidence != null ? `confidence ${c.confidence}` : '', c.snoozedUntil ? `snoozedUntil ${c.snoozedUntil}` : '']
+            .filter(Boolean).join(' · ')),
+        (c.anchors || []).map((a, i) => h('blockquote', { key: i, className: 'jm-quote-line' }, a.quote || ''))))
+      return h(Panel, { title: '到期提醒', kicker: 'DUE', right: headRight },
+        h('div', { className: 'jm-muted', style: { marginBottom: '6px' } }, due.reason || '—'),
+        candidates.length
+          ? h('div', { className: 'jm-seg-list' }, rows)
+          : h('div', { className: 'jm-muted' }, '窗口内没有提醒候选'),
+        due.block
+          ? h('div', { className: 'jm-footnote', style: { marginTop: '8px' } },
+            h('b', null, '实际会注入这段（预览）：'),
+            h('pre', { className: 'jm-preview-text', style: { marginTop: '4px', whiteSpace: 'pre-wrap' } }, due.block))
+          : null)
+    }
+
+    // ── 交接卡预览（D5）：上次会话会带进来哪些线索 ─────────────────────────
+    // 只读装配：不吃缓存、不写日志、不动会话轮次（后端 previewHandoff 保证）。
+    function HandoffPreviewCard({ handoff }) {
+      if (!handoff) return null
+      const lines = handoff.lines || []
+      const bucketLabel = { doing: '上次在做', todo: '未完成', decision: '你说过' }
+      const headRight = h('div', { className: 'jm-head-actions' },
+        h(Badge, { tone: handoff.enabled ? 'success' : 'idle' }, handoff.enabled ? '开' : '关'),
+        handoff.enabled ? h(Badge, { tone: handoff.labAllowed ? 'success' : 'warn' }, handoff.labAllowed ? 'lab 放行' : 'lab 挡住') : null,
+        h(Badge, { tone: 'brand' }, `前 ${handoff.maxTurns} 轮`),
+        h(Badge, { tone: 'idle' }, `≤${handoff.maxLines} 行 / ${handoff.maxChars} 字`),
+        h(Badge, { tone: 'idle' }, `TTL ${handoff.ttlDays} 天`))
+      return h(Panel, { title: '交接卡', kicker: 'HANDOFF', right: headRight },
+        h('div', { className: 'jm-muted', style: { marginBottom: '6px' } }, handoff.reason || '—'),
+        handoff.prevSession
+          ? h('div', { className: 'jm-footnote' }, `上次会话：${String(handoff.prevSession).slice(-12)}${handoff.cacheFile ? ` · 缓存 ${handoff.cacheFile}` : ''}`)
+          : null,
+        lines.length
+          ? h('div', { className: 'jm-seg-list' }, lines.map((l, i) => h('div', { key: i, className: 'jm-seg' },
+            h('div', { className: 'jm-seg-head' },
+              h(Badge, { tone: l.bucket === 'todo' ? 'warn' : l.bucket === 'decision' ? 'brand' : 'idle' }, bucketLabel[l.bucket] || l.bucket),
+              h('span', { className: 'jm-muted' }, l.text || ''),
+              h('span', { className: 'jm-mono jm-muted' }, l.anchor?.short ? `#${l.anchor.short}` : '')),
+            l.anchor?.quote ? h('blockquote', { className: 'jm-quote-line' }, l.anchor.quote) : null)))
+          : h('div', { className: 'jm-muted' }, '现在装配不出交接卡（看看上面的原因）'),
+        handoff.block
+          ? h('div', { className: 'jm-footnote', style: { marginTop: '8px' } },
+            h('b', null, '实际会注入这段（预览）：'),
+            h('pre', { className: 'jm-preview-text', style: { marginTop: '4px', whiteSpace: 'pre-wrap' } }, handoff.block))
+          : null)
+    }
+
     function PreviewTab({ cardId, rev, onRefresh }) {
-      const api = useApi('/preview', { cardId }, true, rev)
+      // 2026-11-29 D5：以前不带 workspace → 没有默认卡的机器上一律「解析不到」，
+      // 预览/交接卡/到期提醒全都看不到。现在补一个工作区输入（存 localStorage，刷新还在）。
+      const [wsDraft, setWsDraft] = React.useState(() => storedWs())
+      const [ws, setWs] = React.useState(() => storedWs())
+      const api = useApi('/preview', { cardId, workspace: ws }, true, rev)
+      const applyWs = () => { saveWs(wsDraft.trim()); setWs(wsDraft.trim()) }
       if (api.loading && !api.data) return h(Loading)
       if (api.error) return h(ErrorBox, { error: api.error })
       const d = api.data || {}
@@ -1382,6 +1616,19 @@ window.__ModuleLoader__.load({
           h('b', null, isJm ? '这是镜台现在实际会注入的内容（jianmu:*）。' : '这是回退源实际会注入的内容（镜台未接管）。'),
           h('span', null, ' 预览只读：不触发注入、不写文件、不影响对话。')),
         (d.warnings || []).length ? h('div', { className: 'jm-warn-line' }, d.warnings.join('；')) : null,
+        h('div', { className: 'jm-field', style: { marginBottom: '8px' } },
+          h('span', null, '按哪个工作区预览'),
+          h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center' } },
+            h('input', {
+              className: 'jm-input',
+              type: 'text',
+              value: wsDraft,
+              placeholder: '例如 C:\\\\work\\\\alice（留空 = 默认卡）',
+              onChange: (e) => setWsDraft(e.target.value),
+              onKeyDown: (e) => { if (e.key === 'Enter') applyWs() },
+            }),
+            h('button', { className: 'jm-btn jm-btn-sm', type: 'button', onClick: applyWs }, '应用')),
+          h('span', { className: 'jm-muted jm-toggle-note' }, '工作区决定命中哪张卡、哪份记忆；交接卡/到期提醒也按它判 lab 闸门')),
         h('div', { className: 'jm-grid' },
           h(Panel, { title: '命中', kicker: 'RESOLUTION' },
             h('div', { className: 'jm-kv' },
@@ -1422,7 +1669,9 @@ window.__ModuleLoader__.load({
             d.memory?.topics ? h(Badge, { tone: 'idle' }, `${num(d.memory.topics.length ?? d.memory.topics)} 个 topic`) : null,
             h(Badge, { tone: d.memory?.truncated ? 'warn' : 'success' }, d.memory?.truncated ? '有截断' : '完整')),
         },
-          h('pre', { className: 'jm-preview-text jm-preview-memory' }, d.memory?.text || '（不注入）')))
+          h('pre', { className: 'jm-preview-text jm-preview-memory' }, d.memory?.text || '（不注入）')),
+        d.due ? h(DuePreviewCard, { due: d.due }) : null,
+        d.handoff ? h(HandoffPreviewCard, { handoff: d.handoff }) : null)
     }
 
     // ── page ───────────────────────────────────────────────────────────────
@@ -1572,6 +1821,10 @@ window.__ModuleLoader__.load({
 .jm-muted{color:var(--dsw-alias-label-secondary);font-size:11px}
 .jm-warn-line{border:1px solid color-mix(in srgb,var(--dsw-alias-state-warn-primary) 30%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 9%,transparent);color:var(--dsw-alias-state-warn-primary);border-radius:9px;padding:8px 11px;font-size:12px}
 .jm-footnote{font-size:11px;color:var(--dsw-alias-label-secondary);margin-top:9px}
+.jm-field-group{display:flex;flex-direction:column;gap:3px;margin-top:12px;padding-top:10px;border-top:1px dashed var(--dsw-alias-border-l1);font-size:12px}
+.jm-field-group b{font-weight:600}
+.jm-input[type="text"]{width:100%;box-sizing:border-box}
+.jm-quote-line{margin:4px 0 0;padding:5px 8px;border-left:3px solid rgba(120,170,255,.45);background:var(--dsw-alias-bg-layer-2);border-radius:0 6px 6px 0;font-size:11.5px;color:var(--dsw-alias-label-secondary);white-space:pre-wrap}
 .jm-intro{font-size:12px;color:var(--dsw-alias-label-secondary);line-height:1.6;margin:-4px 0 14px;padding:9px 12px;border:1px solid var(--dsw-alias-border-l1);border-radius:9px;background:var(--dsw-alias-bg-layer-1)}
 .jm-purpose{font-size:11.5px;line-height:1.65;color:var(--dsw-alias-label-secondary);border:1px dashed var(--dsw-alias-border-l2);border-radius:9px;padding:8px 11px}
 .jm-purpose b{color:var(--dsw-alias-label-primary)}

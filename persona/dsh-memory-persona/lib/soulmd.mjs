@@ -307,11 +307,14 @@ function topicDescriptor(key, text) {
 
 export function renderTopicIndex(topics) {
   if (!topics.length) return ''
-  const rows = topics.map(({ key, title, summary }) => {
+  // 归档项（topics/_archived.txt）只从注入索引隐藏；memory_list 仍列、memory_read 仍可读。
+  const live = topics.filter((t) => !t.archived)
+  if (!live.length) return ''
+  const rows = live.map(({ key, title, summary }) => {
     // 没有标题的 topic（首行直接是「日期 — 结论」）会拿到 title===key，
     // 这时只显示摘要，别把 key 重复两遍浪费注入预算。
-    const head = title && title !== key ? title : ''
-    const body = summary && summary !== title && summary !== key ? summary : ''
+    const head = title && title !== key ? clipForIndex(title, INDEX_TITLE_MAX) : ''
+    const body = summary && summary !== title && summary !== key ? clipForIndex(summary, INDEX_SUMMARY_MAX) : ''
     if (head && body) return `- \`${key}\` — ${head}：${body}`
     if (head) return `- \`${key}\` — ${head}`
     return `- \`${key}\` — ${body || '（无摘要 / no summary）'}`
@@ -336,10 +339,53 @@ export function soulMdMemoryDir() {
   return join(dshHome(), 'soul-md', 'memory')
 }
 
+// ── 2026-11-20 索引瘦身（BOSS 拍板：别太短，不能找不着） ──────────────
+// 背景：记忆段 12,701/15,000，其中动态索引 9,983（79%），124 行 × 约 80 字。
+// 做法：只在「注入索引」里截断 title/summary；memory_list / memory_read 不受影响。
+const INDEX_TITLE_MAX = 28
+const INDEX_SUMMARY_MAX = 40
+const ARCHIVED_FILE = '_archived.txt'
+
+/** 归档名单：一行一个 topic key，# 开头为注释。只影响注入索引，不影响读取。 */
+function readArchivedKeys(dir) {
+  try {
+    const text = readTextOrNull(join(dir, ARCHIVED_FILE))
+    if (text === null) return new Set()
+    return new Set(
+      text.split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter((s) => s && !s.startsWith('#')),
+    )
+  } catch {
+    return new Set()
+  }
+}
+
+/** 截断但尽量在标点/空格/英文词边界处收尾，避免截出半截词（BOSS：别太短、别找不着）。 */
+function clipForIndex(value, max) {
+  const s = String(value ?? '').replace(/\s+/g, ' ').trim()
+  if (s.length <= max) return s
+  const cut = s.slice(0, max)
+  const minKeep = Math.floor(max * 0.5)
+  const m = cut.match(/.*[，。；：、！？,.;:!?]/)
+  if (m && m[0].length >= minKeep) {
+    return m[0].replace(/[，。；：、！？,.;:!?]$/, '') + '…'
+  }
+  const sp = cut.lastIndexOf(' ')
+  if (sp >= minKeep) return cut.slice(0, sp) + '…'
+  // 英文/数字词中间：退到该词开头，不切单词
+  const latin = cut.match(/[A-Za-z0-9]+$/)
+  if (latin && latin[0].length < cut.length) {
+    return cut.slice(0, cut.length - latin[0].length).trimEnd() + '…'
+  }
+  return cut + '…'
+}
+
 export function listTopicsInScope(scope, memoryRoot = soulMdMemoryDir()) {
   const dir = join(memoryRoot, safeMemoryName(scope, 'global'), 'topics')
   let ents = []
   try { ents = readdirSync(dir, { withFileTypes: true }) } catch { return [] }
+  const archivedKeys = readArchivedKeys(dir)
   return ents
     .filter((e) => e.isFile() && e.name.toLowerCase().endsWith('.md'))
     // 2026-11-09：`-待审` 是外部内容隔离区（QQ群/B站评论先进这里），
@@ -351,7 +397,7 @@ export function listTopicsInScope(scope, memoryRoot = soulMdMemoryDir()) {
       const text = readTextOrNull(file)
       if (text === null) return []
       const key = basename(e.name, '.md')
-      return [{ ...topicDescriptor(key, text), file }]
+      return [{ ...topicDescriptor(key, text), file, archived: archivedKeys.has(key) }]
     })
 }
 
@@ -413,9 +459,16 @@ export function renderSoulMdMemory(config, cardName, memoryRoot = soulMdMemoryDi
   }
   const scopes = cardName ? [cardName, 'global'] : ['global']
   const chain = readMemoryChain(scopes, { layered: Boolean(m.layered), memoryRoot })
-  const index = m.layered && m.recall === 'keyword' && m.indexMode === 'recall'
-    ? 'Use jianmu_persona_memory_list for topic keys and summaries; jianmu_persona_memory_read(topic) retrieves full text.'
-    : chain.index
+  // 2026-11-26：让 memoryIndexMode 真正生效。
+  // 旧判定是 `m.recall === 'keyword' && m.indexMode === 'recall'`，而镜台把 recall 写死 'off'
+  // ⇒ all / recall / off 三种模式渲染结果完全一样（实测 10,465 字完全一致），属于死开关。
+  // 现改为只认 indexMode：off = 不注索引；recall = 只注一行检索指路；all = 全量（保留可回滚）。
+  const indexMode = !m.layered ? 'off' : (m.indexMode === 'recall' || m.indexMode === 'off' ? m.indexMode : 'all')
+  const index = indexMode === 'off'
+    ? ''
+    : indexMode === 'recall'
+      ? '主题索引已改为按需检索：先用 jianmu_persona_memory_find(query)（语义）或 jianmu_persona_memory_list(query)（词法）找 key，再用 jianmu_persona_memory_read(topic) 读全文。'
+      : chain.index
   const rendered = [chain.text, index].filter(Boolean).join('\n\n')
   const cap = Math.max(0, Math.floor(m.injectMaxChars ?? 8000))
   const base = {

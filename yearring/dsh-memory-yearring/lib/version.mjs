@@ -5,7 +5,7 @@
  * 「export」是导出，不是检索，允许。
  */
 
-export const VERSION = '0.4.5'
+export const VERSION = '0.5.3'
 export const SCHEMA_VERSION = 1
 export const CONTRACT_VERSION = 1
 export const ROOT_CONTRACT_VERSION = 1
@@ -31,6 +31,12 @@ export const ALLOWED_TOOLS = Object.freeze([
   'jianmu_year_rebuild',
   'jianmu_year_verify',
   'jianmu_year_export',
+  // 主动提醒（v1.1，2026-11-21；受年轮工具前缀约束，注册名为 jianmu_year_due_*）
+  'jianmu_year_due_list',
+  'jianmu_year_due_stats',
+  'jianmu_year_due_import',
+  'jianmu_year_due_set_state',
+  'jianmu_year_due_run',
 ])
 
 /** claim 种类 */

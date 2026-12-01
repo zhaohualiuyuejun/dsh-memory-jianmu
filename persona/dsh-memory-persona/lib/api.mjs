@@ -299,6 +299,17 @@ export async function apiSettings({ dataRoot, ctx = null, profile = 'desktop', c
     autoRecallLabOnly: config.autoRecallLabOnly !== false,
     autoRecallLabWorkspaces: String(config.autoRecallLabWorkspaces || ''),
     conflictCard: config.conflictCard === true,
+    // D4 交接卡（2026-11-29）
+    handoffCard: config.handoffCard === true,
+    handoffLabOnly: config.handoffLabOnly !== false,
+    handoffLabWorkspaces: String(config.handoffLabWorkspaces || ''),
+    handoffMaxLines: Number(config.handoffMaxLines) || 6,
+    handoffMaxChars: Number(config.handoffMaxChars) || 400,
+    handoffTtlDays: Number(config.handoffTtlDays) || 7,
+    handoffMinClaims: Number(config.handoffMinClaims) || 3,
+    handoffMaxClaims: Number(config.handoffMaxClaims) || 400,
+    handoffWaitMs: Number.isFinite(Number(config.handoffWaitMs)) ? Number(config.handoffWaitMs) : 300,
+    handoffMaxTurns: Number(config.handoffMaxTurns) || 2,
     maxBytes: Number(config.maxBytes) || 262144,
   }, reg.ok ? reg.settings : {})
   const takeover = Boolean(config.injectEnabled)

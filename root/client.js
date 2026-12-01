@@ -5,7 +5,7 @@ window.__ModuleLoader__.load({
     const h = React.createElement
     const API = '/api/memory-store'
     // UI 显示的插件版本：与 package.json 一致（发布检查会强制核对）
-    const PLUGIN_VERSION = '0.2.8'
+    const PLUGIN_VERSION = '0.2.9'
 
     // ── helpers ────────────────────────────────────────────────────────────
     function qs(params) {
@@ -168,6 +168,48 @@ window.__ModuleLoader__.load({
       h('ellipse', { cx: 12, cy: 6, rx: 7, ry: 3 }),
       h('path', { d: 'M5 6v6c0 1.7 3.1 3 7 3s7-1.3 7-3V6' }),
       h('path', { d: 'M5 12v6c0 1.7 3.1 3 7 3s7-1.3 7-3v-6' }))
+    }
+
+    // P0-2（1.1 D6）：首导入是文本-only —— 缺向量时给醒目提示 + 一键补向量
+    function ReembedNotice({ rev, onDone }) {
+      const info = useApi('/reembed', {}, true, rev)
+      const [pending, setPending] = React.useState(null)
+      const [busy, setBusy] = React.useState(false)
+      const d = info.data
+      if (!d || !d.ok || !(Number(d.totalMissing) > 0)) return null
+      const list = (d.personas || []).map((p) => `${p.personaId} ${fmtNum(p.missing)} 块`).join('、')
+      const est = (d.personas || []).reduce((s, p) => s + (Number(p.estYuan) || 0), 0)
+      const start = async (personaId) => {
+        setBusy(true)
+        try {
+          const r = await postWrite('/reembed', { confirm: true, personaId })
+          setPending(null)
+          onDone(r, null)
+        } catch (e) {
+          onDone(null, e)
+        } finally { setBusy(false) }
+      }
+      return h('div', { className: 'jm-warnbox' },
+        h('b', null, `有 ${fmtNum(d.totalMissing)} 块没有向量（已存下但检索看不见）`),
+        h('div', null, `缺向量：${list}。补向量 = 重嵌该人格全部块，约 ¥${est.toFixed(3)}（走嵌入接口、按量计费）。`),
+        !d.embeddingConfigured
+          ? h('div', null, '嵌入密钥还没配：先在下面填「嵌入 API Key」，或让寻枝配置里存在 apiKey。')
+          : null,
+        pending
+          ? h('div', null,
+            h('span', null, `确认重嵌 ${pending.personaId === 'all' ? '全部人格' : pending.personaId}（约 ¥${(Number(pending.estYuan) || 0).toFixed(3)}）？`),
+            h('button', { className: 'jm-btn jm-btn-sm', disabled: busy, onClick: () => start(pending.personaId) }, busy ? '启动中…' : '确认开始'),
+            h('button', { className: 'jm-btn jm-btn-sm', disabled: busy, onClick: () => setPending(null) }, '取消'))
+          : h('div', null,
+            h('button', {
+              className: 'jm-btn jm-btn-sm',
+              disabled: !d.embeddingConfigured || busy,
+              onClick: () => {
+                const first = (d.personas || [])[0]
+                if (first) setPending({ personaId: d.personas.length > 1 ? 'all' : first.personaId, estYuan: est })
+              },
+            }, '补向量'),
+            (d.personas || []).length > 1 ? h('span', { className: 'jm-hint' }, '（多人格时一次全补）') : null))
     }
 
     // ── 主页面 ─────────────────────────────────────────────────────────────
@@ -350,6 +392,14 @@ window.__ModuleLoader__.load({
             h('ul', null, st.warnings.map((w, i) => h('li', { key: i }, String(w)))))
           : null,
 
+        h(ReembedNotice, {
+          rev,
+          onDone: (r, e) => {
+            if (e) { setMsg({ tone: 'error', text: writeErrText(e) }); return }
+            setMsg({ tone: 'success', text: `已开始补向量（后台，pid ${r?.pid ?? '—'}）。完成后点刷新看缺向量归零；日志：${r?.logFile || '—'}` })
+          },
+        }),
+
         // ── 人格 scope ────────────────────────────────────────────────────
         h('div', { className: 'jm-section' },
           h('div', { className: 'jm-section-head' }, h('h3', null, '人格 scope'), h('span', { className: 'jm-hint' }, '数字与工具 jianmu_store_status 同口径')),
@@ -433,7 +483,7 @@ window.__ModuleLoader__.load({
               h('div', { className: 'jm-field-label' }, '归档目录（备份/回退快照）'),
               h('input', {
                 className: 'jm-input', type: 'text', spellCheck: false,
-                placeholder: '留空 = 只保留最近 2 份并自动清理；建议填别的盘，如 H:\\deepseek\\jianmu-archive',
+                placeholder: '留空 = 只保留最近 2 份并自动清理；建议填别的盘，如 D:\\jianmu-archive',
                 value: draft?.archiveDir ?? '',
                 disabled: !s?.writable || busy === 'save',
                 onChange: (e) => setDraft((d) => ({ ...d, archiveDir: e.target.value })),

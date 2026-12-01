@@ -6,7 +6,7 @@ window.__ModuleLoader__.load({
     const API = '/api/year-ring'
     const STARMAP_API = '/api/jianmu-starmap'
     // UI 显示的插件版本：与 package.json 一致（发布检查会强制核对）
-    const PLUGIN_VERSION = '0.4.5'
+    const PLUGIN_VERSION = '0.5.3'
 
     // ── helpers ────────────────────────────────────────────────────────────
     function qs(params) {
@@ -189,6 +189,153 @@ window.__ModuleLoader__.load({
     }
 
     // ── main panel ─────────────────────────────────────────────────────────
+    // ── 主动提醒（D2 · B1/B3）：due 列表 + 手工改状态 + 一键暂停 ──────────
+    // 数据在年轮自己的 year/<pid>/due/；这里只列/改状态，不碰 claims。
+    const DUE_STATUS_LABEL = { open: '待办', snoozed: '稍后', done: '已完成', canceled: '已取消', acknowledged: '已知悉' }
+    const DUE_OWNER_LABEL = { user: '你', assistant: '我', unknown: '不明' }
+    const ymdOfLocal = (d) => {
+      const p = (x) => String(x).padStart(2, '0')
+      return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+    }
+    async function postJson(path, body) {
+      const res = await fetch(`${API}${path}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-dsh-jianmu': '1' },
+        body: JSON.stringify(body),
+      })
+      const out = await res.json().catch(() => null)
+      if (!res.ok || !out || out.ok === false) {
+        const e = new Error(out?.error?.message || out?.message || `HTTP ${res.status}`)
+        e.code = out?.code || out?.error?.code || `HTTP_${res.status}`
+        e.actualRevision = out?.actualRevision
+        throw e
+      }
+      return out
+    }
+
+    function DuePanel({ personaId, rev, onChanged }) {
+      const [filter, setFilter] = React.useState('open')
+      const [busy, setBusy] = React.useState(false)
+      const [msg, setMsg] = React.useState(null)
+      const [detail, setDetail] = React.useState('')
+      const queryStatus = filter === 'all' ? '' : filter
+      const due = useApi('/due', {
+        personaId, status: queryStatus, limit: 100, includeAll: filter === 'all' ? 1 : 0,
+      }, Boolean(personaId), rev)
+      const stat = useApi('/due/stats', { personaId }, Boolean(personaId), rev)
+      const st = useApi('/settings', {}, true, rev)
+      const rows = due.data?.items || []
+      const byStatus = stat.data?.byStatus || {}
+      const values = st.data?.values || {}
+      const revision = st.data?.revision ?? null
+      const today = ymdOfLocal(new Date())
+      const tomorrow = ymdOfLocal(new Date(Date.now() + 86400000))
+      const openCount = Number(byStatus.open || 0) + Number(byStatus.acknowledged || 0)
+      const doneCount = Number(byStatus.done || 0)
+      const snoozedCount = Number(byStatus.snoozed || 0)
+      const overdue = (d) => d.status === 'open' && d.dueDate && d.dueDate < today
+
+      const run = async (fn, okText) => {
+        setBusy(true); setMsg(null)
+        try {
+          await fn()
+          setMsg({ tone: 'ok', text: okText })
+          if (onChanged) onChanged()
+        } catch (e) {
+          if (e.code === 'STALE_SETTINGS') {
+            setMsg({ tone: 'warn', text: '设置刚被改过，已刷新，请再点一次' })
+            if (onChanged) onChanged()
+          } else {
+            setMsg({ tone: 'warn', text: (e.code ? `[${e.code}] ` : '') + (e.message || String(e)) })
+          }
+        } finally { setBusy(false) }
+      }
+      const setState = (d, status, extra) => run(
+        () => postJson('/due/state', { personaId, dueId: d.dueId, status, ...(extra || {}) }),
+        `已把「${d.title}」改为「${DUE_STATUS_LABEL[status] || status}」`,
+      )
+      const flip = (key) => {
+        const next = !(key === 'autoDigest' ? values.autoDigest : values.autoDue)
+        const label = key === 'autoDigest' ? '自动消化' : '自动抽取'
+        return run(
+          () => postJson('/settings', { patch: { [key]: next }, expectedRevision: revision, confirm: true }),
+          `${label}已${next ? '开启' : '暂停'}`,
+        )
+      }
+      const btn = (text, onClick, tone) => h('button', {
+        className: `yr-btn yr-btn-sm${tone === 'warn' ? ' yr-btn-warn' : ''}`,
+        disabled: busy, onClick,
+      }, text)
+      const tab = (key, text, count) => h('button', {
+        className: `yr-due-tab${filter === key ? ' is-active' : ''}`,
+        onClick: () => setFilter(key),
+      }, count == null ? text : [text, ' ', h('b', { key: 'n' }, num(count))])
+
+      const head = h('div', { className: 'yr-due-head' },
+        h('div', { className: 'yr-due-title' },
+          h('b', null, '提醒'),
+          h('span', { className: 'yr-due-sub' }, '到期/待办 · 状态只认显式改动')),
+        h('div', { className: 'yr-due-switches' },
+          h('span', { className: 'yr-due-switch' },
+            h('span', null, '自动消化'),
+            h('b', { className: values.autoDigest ? 'is-on' : 'is-off' }, values.autoDigest ? '开' : '关'),
+            btn(values.autoDigest ? '暂停' : '开启', () => flip('autoDigest'))),
+          h('span', { className: 'yr-due-switch' },
+            h('span', null, '自动抽取'),
+            h('b', { className: values.autoDue ? 'is-on' : 'is-off' }, values.autoDue ? '开' : '关'),
+            btn(values.autoDue ? '暂停' : '开启', () => flip('autoDue')))))
+
+      const filters = h('div', { className: 'yr-due-filters' },
+        tab('open', '待办', openCount),
+        tab('snoozed', '稍后', snoozedCount),
+        tab('done', '已完成', doneCount),
+        tab('all', '全部'),
+        values.autoDigest === false && values.autoDue === false
+          ? h('span', { className: 'yr-due-note' }, '自动任务都关了：提醒不会自己长出来')
+          : null)
+
+      const item = (d) => {
+        const acts = h('div', { className: 'yr-due-actions' },
+          d.status === 'open' ? btn('完成', () => setState(d, 'done')) : null,
+          d.status === 'open' ? btn('稍后 1 天', () => setState(d, 'snoozed', { snoozedUntil: tomorrow + 'T09:00:00+08:00' })) : null,
+          d.status === 'open' ? btn('取消', () => setState(d, 'canceled'), 'warn') : null,
+          d.status === 'snoozed' ? btn('恢复', () => setState(d, 'open')) : null,
+          d.status === 'snoozed' ? btn('完成', () => setState(d, 'done')) : null,
+          (d.status === 'done' || d.status === 'canceled') ? btn('重开', () => setState(d, 'open')) : null,
+          (d.anchors || []).length ? btn(detail === d.dueId ? '收起原话' : '看原话', () => setDetail(detail === d.dueId ? '' : d.dueId)) : null)
+        const anchors = detail === d.dueId
+          ? h('div', { className: 'yr-due-anchors' },
+            (d.anchors || []).map((a, i) => h('blockquote', { key: i, className: 'yr-quote' },
+              (a.quote || '') + (a.claimId ? `　（claim ${String(a.claimId).slice(0, 10)}…）` : ''))))
+          : null
+        return h('div', { key: d.dueId, className: 'yr-due-item' },
+          h('div', { className: 'yr-due-item-top' },
+            h('span', { className: `yr-due-date${overdue(d) ? ' is-overdue' : ''}` },
+              d.dueDate, overdue(d) ? ' · 已过期' : (d.status === 'snoozed' && d.snoozedUntil ? ' · 稍后' : '')),
+            h(Badge, { tone: d.status === 'done' ? 'ok' : d.status === 'snoozed' ? 'warn' : overdue(d) ? 'warn' : 'brand' },
+              DUE_STATUS_LABEL[d.status] || d.status),
+            h('span', { className: 'yr-due-owner' }, DUE_OWNER_LABEL[d.owner] || d.owner || ''),
+            h('span', { className: 'yr-due-kind' }, d.kind || '')),
+          h('div', { className: 'yr-due-item-title' }, d.title),
+          d.detail ? h('div', { className: 'yr-due-item-detail' }, d.detail) : null,
+          acts,
+          anchors)
+      }
+
+      const emptyOrList = rows.length
+        ? h('div', { className: 'yr-due-list' }, rows.map(item))
+        : h('div', { className: 'yr-due-empty' },
+          filter === 'open' ? '没有待办的提醒（承诺、约定、借还、截止日都会出现在这里）' : '这个状态下没有记录')
+
+      return h('div', { className: 'yr-due' },
+        head,
+        filters,
+        msg ? h('div', { className: `yr-due-msg${msg.tone === 'warn' ? ' is-warn' : ''}` }, msg.text) : null,
+        due.loading ? h(Loading) : null,
+        due.error ? h(ErrorBox, { error: due.error, onRetry: onChanged }) : null,
+        emptyOrList)
+    }
+
     function YearringPanel(props) {
       const personaId = props?.personaId || null
       const [rev, setRev] = React.useState(0)
@@ -305,6 +452,7 @@ window.__ModuleLoader__.load({
           h(Stat, { label: '主题', value: num(groupRows.length), sub: `${num(topics.data?.total ?? topicRows.length)} 个子主题` }),
           h(Stat, { label: '最近运行', value: lastRun ? fmtTime(lastRun.at) : '—', sub: lastRun ? `${lastRun.claimsWritten} 条 / ${lastRun.status}` : '还没跑过' }),
           h(Stat, { label: '近期花费', value: totalCost ? `¥${totalCost.toFixed(4)}` : '—', sub: '按估算单价' })),
+        h(DuePanel, { personaId, rev, onChanged: refresh }),
 
         (counts.claims || 0) === 0
           ? (cov.rootChunks > 0 ? null : h(Empty, {
@@ -494,6 +642,34 @@ window.__ModuleLoader__.load({
 .yr-run-actions{display:flex;gap:8px;flex-wrap:wrap}
 .yr-run-note{font-size:11px;color:var(--dsw-alias-label-tertiary)}
 .yr-run-note.is-warn{color:#b87319}
+.yr-due{border:1px solid var(--dsw-alias-border-l1);border-radius:12px;background:var(--dsw-alias-bg-layer-1);padding:12px 14px;display:flex;flex-direction:column;gap:8px}
+.yr-due-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.yr-due-title{display:flex;align-items:baseline;gap:8px;font-size:13px;flex-wrap:wrap}
+.yr-due-sub{font-size:11px;color:var(--dsw-alias-label-tertiary)}
+.yr-due-switches{display:flex;gap:14px;flex-wrap:wrap}
+.yr-due-switch{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--dsw-alias-label-secondary)}
+.yr-due-switch b{font-size:11px;padding:0 5px;border-radius:999px;background:var(--dsw-alias-bg-layer-2)}
+.yr-due-switch b.is-on{color:#2e9e78}
+.yr-due-switch b.is-off{color:var(--dsw-alias-label-tertiary)}
+.yr-due-filters{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.yr-due-tab{border:1px solid var(--dsw-alias-border-l1);background:transparent;color:inherit;border-radius:999px;padding:3px 10px;font-size:11px;cursor:pointer}
+.yr-due-tab b{font-variant-numeric:tabular-nums}
+.yr-due-tab.is-active{background:rgba(80,140,255,.12);border-color:rgba(80,140,255,.45);font-weight:600}
+.yr-due-note{font-size:11px;color:#b87319;margin-left:auto}
+.yr-due-msg{font-size:11px;color:var(--dsw-alias-label-secondary)}
+.yr-due-msg.is-warn{color:#b87319}
+.yr-due-empty{font-size:12px;color:var(--dsw-alias-label-tertiary);padding:10px 2px}
+.yr-due-list{display:flex;flex-direction:column;gap:8px;max-height:340px;overflow:auto}
+.yr-due-item{border:1px solid var(--dsw-alias-border-l1);border-radius:10px;padding:8px 10px;background:var(--dsw-alias-bg-layer-1)}
+.yr-due-item-top{display:flex;align-items:center;gap:8px;font-size:11px;color:var(--dsw-alias-label-secondary);flex-wrap:wrap}
+.yr-due-date{font-variant-numeric:tabular-nums}
+.yr-due-date.is-overdue{color:#c0504d;font-weight:600}
+.yr-due-owner,.yr-due-kind{color:var(--dsw-alias-label-tertiary)}
+.yr-due-item-title{font-weight:600;margin-top:4px;font-size:12.5px}
+.yr-due-item-detail{font-size:11px;color:var(--dsw-alias-label-secondary);margin-top:2px}
+.yr-due-actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
+.yr-btn-warn{color:#b87319}
+.yr-due-anchors{margin-top:6px;display:flex;flex-direction:column;gap:6px}
 .yr-loading{font-size:12px;color:var(--dsw-alias-label-secondary);padding:8px 2px}
 .yr-page{padding:18px 22px 34px;max-width:1280px;margin:0 auto;box-sizing:border-box;min-width:0}
 .yr-persona-bar{display:flex;align-items:center;gap:8px;margin-bottom:12px;font-size:12px;color:var(--dsw-alias-label-secondary)}
@@ -554,6 +730,9 @@ window.__ModuleLoader__.load({
       }
       if (code === 'BUILD_RUNNING') return '已经有一个构建在跑，等它结束后再点。'
       if (code === 'SPAWN_FAILED') return '构建进程没能启动（插件目录可能不完整）。'
+      if (/BACKFILL|嵌入|apiKey|API Key|provider/i.test(t)) {
+        return '补向量失败：先在「记忆检索」里配置可用的嵌入服务（云端 API Key 或本机 Ollama），再点「补向量并重建」。下方日志尾有具体原因。'
+      }
       return `构建失败（${code || '未知'}）。下方是日志尾部。`
     }
 
@@ -584,7 +763,8 @@ window.__ModuleLoader__.load({
             .then((s) => {
               if (!aliveRef.current || !s || !s.ok) return
               if (s.running) {
-                setBuild({ busy: true, tone: 'muted', msg: `构建中… 已 ${Math.round((Number(s.elapsedMs) || 0) / 1000)} 秒`, tail: s.tail || '' })
+                const ph = s.phase === 'backfill' ? '补向量中' : '构建中'
+                setBuild({ busy: true, tone: 'muted', msg: `${ph}… 已 ${Math.round((Number(s.elapsedMs) || 0) / 1000)} 秒`, tail: s.tail || '' })
                 return
               }
               stopPoll()
@@ -598,12 +778,12 @@ window.__ModuleLoader__.load({
             .catch(() => { /* 网络抖动就等下一轮 */ })
         }, 1500)
       }
-      const startBuild = () => {
-        setBuild({ busy: true, tone: 'muted', msg: '正在启动构建…', tail: '' })
+      const startBuild = (backfill = false) => {
+        setBuild({ busy: true, tone: 'muted', msg: backfill ? '正在启动（补向量 + 重建）…' : '正在启动构建…', tail: '' })
         // 显式带上当前已知人格：不让 Python 侧再猜（旧版不传 = 走 alice/bob 测试夹具 → 必崩）
         const ids = (state.data?.personas || []).map((p) => p.id).filter(Boolean)
-        const payload = ids.length ? JSON.stringify({ confirm: 1, personas: ids }) : ''
-        fetch(`${STARMAP_API}/build?confirm=1`, {
+        const payload = JSON.stringify({ confirm: 1, personas: ids, ...(backfill ? { backfill: 1 } : {}) })
+        fetch(`${STARMAP_API}/build?confirm=1${backfill ? '&backfill=1' : ''}`, {
           method: 'POST',
           headers: payload ? { 'content-type': 'application/json' } : undefined,
           body: payload || undefined,
@@ -706,7 +886,8 @@ window.__ModuleLoader__.load({
             h('div', { className: 'yr-empty-body' }, msg),
             h('div', { className: 'yr-empty-hint' }, '生成需要带 numpy 的 Python：DSH 自带的 Python 已包含，面板会自动探测。首次构建通常 1~3 分钟。'),
             h('div', { style: { marginTop: '10px', display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' } },
-              h('button', { className: 'yr-btn', disabled: build.busy, onClick: startBuild }, build.busy ? '构建中…' : '重建星图'),
+              h('button', { className: 'yr-btn', disabled: build.busy, onClick: () => startBuild(false) }, build.busy ? '构建中…' : '重建星图'),
+              h('button', { className: 'yr-btn yr-btn-sm', disabled: build.busy, onClick: () => startBuild(true) }, '补向量并重建'),
               h('button', { className: 'yr-btn yr-btn-sm', onClick: loadStatus }, '刷新状态'),
               build.msg ? h('span', { className: `yr-empty-hint${build.tone === 'warn' ? ' is-warn' : ''}` }, build.msg) : null),
             build.tail

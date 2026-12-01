@@ -1,5 +1,14 @@
 # CHANGELOG
 
+## 0.2.9 — 2026-12-01
+
+**v1.1 · 首导入缺向量提示 + 一键后台重嵌（施工 E3 / P0-2）**：
+- 新增 `missingVectorSummary` / `reembedAdvice`：把原先低频、只出现在 status 里的 `missingVectorIds` 升级成「导完立刻能看到的缺口摘要 + 下一步建议」，不改变任何既有字段语义。
+- 新增 `GET/POST /api/memory-store/reembed`：后台 detached 重嵌，**密钥走环境变量不落备份**；无缺口时安全返回 `NOTHING_TO_REEMBED`。
+- 客户端：缺向量提示条（仅 `missing > 0` 出现，带二次确认；未配密钥时给中文提示），ingest 结果里同步带重嵌提示。
+- 自测（2026-12-01 发版日实测）：`selftest 78/78`、`httpapi-selftest 32/32`、`client-smoke 7/7`、`hardclaim 34/34`。
+- 真机（2026-11-30）：当前库 `totalMissing=0`；临时根复制 bob（无向量）实测 `missing 3770 → 0`（rows 3770，约 ¥0.06–0.13）。**正向 spawn 只验到「同款 CLI + 环境变量」级**，不拿真库造脏数据。
+
 ## 0.2.8 — 2026-11-15
 
 C 盘膨胀治理：备份/回退快照不再无限增长（只改归档位置与保留策略，不动记忆数据）：

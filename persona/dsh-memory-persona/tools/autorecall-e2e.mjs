@@ -132,10 +132,10 @@ const txt = memoryText(SID)
 check('A1 预取被调用一次', prefetchCalls.length === 1, prefetchCalls.length)
 check('A2 查询文本是用户原话（去掉问句虚词也照传）', prefetchCalls[0]?.query?.includes('上次那家店'), prefetchCalls[0]?.query)
 check('A3 assemble 有等待（等到预取完成，但不无限等）', waitedMs >= 20 && waitedMs < 2000, waitedMs)
-check('A4 记忆段出现自动召回块', txt.includes('【可能相关的旧记忆'), txt.slice(0, 120))
+check('A4 记忆段出现自动召回块', txt.includes('【更早的记忆'), txt.slice(0, 120))
 check('A5 注入行带日期与角色', txt.includes('2026-10-03 · 用户：'), txt)
 check('A6 第二条（无字面但分数不够高）被 G1 挡掉', !txt.includes('根藏备份放 备份盘'), txt)
-check('A7 末尾有「不要主动提起」', txt.includes('不要主动提起'))
+check('A7 末尾是「对得上才自然提」的新口吻', txt.includes('自然带出') && txt.includes('对不上就不要提'))
 check('A8 预取只带元数据参数', prefetchCalls[0]?.deadlineMs === 800 && prefetchCalls[0]?.minScore === 0.6, { d: prefetchCalls[0]?.deadlineMs, m: prefetchCalls[0]?.minScore })
 
 // ── B. 冷却：同一会话紧接着再问不重复预取 ──────────────────────────────────
@@ -148,23 +148,25 @@ await emit('agent/inbox/claimed', { agent: { session: { id: SID2, header: { cwd:
 const before = prefetchCalls.length
 await assemble(SID2)
 check('C1 闲聊不预取', prefetchCalls.length === before, prefetchCalls.length)
-check('C2 闲聊的记忆段没有召回块', !memoryText(SID2).includes('【可能相关的旧记忆'), memoryText(SID2).slice(0, 80))
+check('C2 闲聊的记忆段没有召回块', !memoryText(SID2).includes('【更早的记忆'), memoryText(SID2).slice(0, 80))
 
 // ── C3. 渲染顺序：人格段先取用，不能把自动召回块吞掉 ──────────────────────
 // 真实宿主按 order 渲染：jianmu:persona(0) 先于 jianmu:memory(0.5)。
 const SID_ORDER = 'session-autorecall-order'
 fakePrefetch = async () => ({
   ok: true, code: 'HIT',
-  hits: [{ chunkId: 'c-order', session: 's-old', seq: 7, t: 1791000000000, dateText: '2026-10-03', role: 'user', score: 0.82, lex: 0.5, text: '那家店在东门，老板姓陈。' }],
+  hits: [{ chunkId: 'c-order', session: 's-old', seq: 7, t: 1791000000000, dateText: '2026-10-03', role: 'user', score: 0.82, lex: 0.5, text: '那家店在西门的二楼，老板娘姓周。' }],
 })
 await emit('agent/inbox/claimed', { agent: { session: { id: SID_ORDER, header: { cwd: WS } } }, message: userMsg('上次那家店在哪来着？'), turn: 1 })
 await assemble(SID_ORDER)
+// L2：预取是异步的；assemble 的 waitFor 只等一次，这里再给一拍，避免抢在 resolve 前渲染
+await new Promise((r) => setTimeout(r, 50))
 const asmOrder = { agent: { session: { id: SID_ORDER, header: { cwd: WS } } }, agentSession: {} }
 const personaSec = sections.find((s) => s.name === 'jianmu:persona')
 const pFirst = String(personaSec?.text?.(asmOrder) ?? '')
 const mAfter = String(memorySection()?.text?.(asmOrder) ?? '')
 check('C3 人格段先渲染后，记忆段仍拿到自动召回块',
-  typeof pFirst === 'string' && mAfter.includes('【可能相关的旧记忆') && mAfter.includes('2026-10-03 · 用户：'), { p: pFirst.slice(0, 40), m: mAfter.slice(0, 80) })
+  typeof pFirst === 'string' && mAfter.includes('【更早的记忆') && mAfter.includes('2026-10-03 · 用户：'), { p: pFirst.slice(0, 40), m: mAfter.slice(0, 80) })
 
 // ── D. labOnly：非实验工作区不触发 ────────────────────────────────────────
 dispose()

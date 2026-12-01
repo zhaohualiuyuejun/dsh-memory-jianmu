@@ -16,7 +16,7 @@
         expandMaxOutputTokens: 8000
         expandTimeoutMs: 60000
         expandRetries: 1
-        injectEnabled: false
+        injectEnabled: true
         injectMaxChars: 12000
         injectPersonaOrder: 0
         injectMemoryOrder: 0.5

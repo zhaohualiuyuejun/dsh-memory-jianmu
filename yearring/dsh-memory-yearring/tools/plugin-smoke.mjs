@@ -17,6 +17,7 @@ import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { fileURLToPath } from 'node:url'
 import { EventEmitter } from 'node:events'
+import { ALLOWED_TOOLS } from '../lib/version.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const PKG_DIR = join(HERE, '..')
@@ -90,7 +91,7 @@ try {
 
 if (dispose) {
   ok('apply 返回 dispose 函数', typeof dispose === 'function')
-  ok('注册工具数 = 7', tools.size === 7, [...tools.keys()])
+  ok(`注册工具数 = ${ALLOWED_TOOLS.length}`, tools.size === ALLOWED_TOOLS.length, [...tools.keys()])
   const expected = [
     'jianmu_year_status', 'jianmu_year_topics', 'jianmu_year_claim',
     'jianmu_year_run', 'jianmu_year_rebuild', 'jianmu_year_verify', 'jianmu_year_export',
@@ -107,6 +108,14 @@ if (dispose) {
     Boolean(auto && auto.enabled === true && Number.isFinite(auto.nextRunAt)),
     auto)
   ok('自动消化默认对齐到每小时 :27', Boolean(auto && auto.minute === 27), auto?.minute)
+  // 2026-11-28 D1：due 自动抽取默认关（lab 手动开）+ 独立预算/节流（B3 的成本可见前提）
+  ok('due 自动抽取已接线（默认关）', Boolean(auto && auto.due && auto.due.enabled === false), auto?.due)
+  ok('due 自动抽取默认值：300 条 / 6h 节流 / 20 万 token 日预算',
+    Boolean(auto && auto.due && auto.due.maxClaims === 300
+      && auto.due.throttleMinutes === 360 && auto.due.dailyTokenBudget === 200000), auto?.due)
+  const dueRun = tools.get('jianmu_year_due_run')
+  ok('due_run 暴露游标开关 useCursor',
+    Boolean(dueRun && dueRun.parameters && dueRun.parameters.properties && dueRun.parameters.properties.useCursor), dueRun?.parameters)
   try {
     dispose()
     ok('dispose 不抛', true)

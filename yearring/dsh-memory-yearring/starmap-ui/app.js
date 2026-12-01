@@ -462,7 +462,11 @@ async function loadPersona(p) {
   S.isolate = -1
   if (S.bandGuides) S.bandGuides.material.uniforms.uIsolate.value = -1
   resetTime()
-  $('#subtitle').textContent = `${DISPLAY[p] || p} · ${n.toLocaleString()} 条 claim · ${stats.k} 主题 · 建于 ${stats.builtAt.replace('T', ' ')}`
+  const missN = Number(stats.missingVectors) || 0
+  const claimN = Number(stats.claims) || n
+  $('#subtitle').textContent = missN
+    ? `${DISPLAY[p] || p} · ${n.toLocaleString()} / ${claimN.toLocaleString()} 条 claim（缺 ${missN} 条向量未画） · ${stats.k} 主题 · 建于 ${stats.builtAt.replace('T', ' ')}`
+    : `${DISPLAY[p] || p} · ${n.toLocaleString()} 条 claim · ${stats.k} 主题 · 建于 ${stats.builtAt.replace('T', ' ')}`
   // 通知宿主记住当前人格：否则切走再回来会被宿主 localStorage 的旧值覆盖
   if (EMBED) {
     try { parent.postMessage({ type: 'jianmu-starmap:persona', personaId: p }, '*') } catch { /* ignore */ }
@@ -1258,6 +1262,17 @@ $('#theme').addEventListener('click', (e) => {
 function buildPanels(stats, meta) {
   const d = (t) => { const x = new Date(t); return `${x.getMonth() + 1}/${x.getDate()}` }
   $('#p-pts').textContent = S.n.toLocaleString()
+  {
+    const missN = Number(stats.missingVectors) || 0
+    const el = $('#p-miss')
+    if (el) {
+      el.textContent = missN ? `${missN.toLocaleString()} 条` : '0'
+      el.style.color = missN ? '#e0b183' : ''
+      el.title = missN
+        ? `年轮共 ${(Number(stats.claims) || S.n).toLocaleString()} 条 claim，其中 ${missN} 条没有向量、没画进星图。点「补向量并重建」补齐。`
+        : '全部 claim 都已画进星图'
+    }
+  }
   $('#p-br').textContent = `${stats.k} / ${new Set(stats.branches.map((b) => b.region)).size}`
   const ringEl = $('#p-ring')
   if (ringEl) ringEl.textContent = S.ringN
@@ -1952,8 +1967,12 @@ const BUILD_STATUS_URL = `${STARMAP_API}/build-status`
 let buildPoll = null
 
 function setBuildUi(running, text, tail) {
-  const btn = $('#buildbtn'), msg = $('#buildmsg')
-  if (btn) { btn.disabled = !!running; btn.textContent = running ? '重建中…' : '重建星图' }
+  const btn = $('#buildbtn'), msg = $('#buildmsg'), bf = $('#backfillbtn')
+  if (btn) {
+    btn.disabled = !!running
+    btn.textContent = running ? (/补向量/.test(String(text || '')) ? '补向量中…' : '重建中…') : '重建星图'
+  }
+  if (bf) bf.disabled = !!running
   if (msg) { msg.textContent = text || ''; msg.title = tail || text || '' }
 }
 
@@ -1971,8 +1990,11 @@ async function refreshAfterBuild() {
   try {
     await loadPersona(S.persona)
     await syncPersonaButtons()
+    const missN = Number(S.stats?.missingVectors) || 0
     const pts = $('#p-pts') ? $('#p-pts').textContent : ''
-    setBuildUi(false, `完成 · ${pts} 点`)
+    setBuildUi(false, missN
+      ? `完成 · ${pts} 点（仍缺 ${missN} 条向量，点「补向量并重建」）`
+      : `完成 · ${pts} 点`)
   } catch (e) {
     setBuildUi(false, `构建完成，但刷新失败：${e.message}`)
     fail(e)
@@ -1991,7 +2013,8 @@ async function pollBuild() {
       done = true; stopBuildPoll(); setBuildUi(false, `状态查询失败：${e.message}`); return
     }
     if (s.running) {
-      setBuildUi(true, `重建中… ${Math.round((Number(s.elapsedMs) || 0) / 1000)}s`)
+      const ph = s.phase === 'backfill' ? '补向量中' : '重建中'
+      setBuildUi(true, `${ph}… ${Math.round((Number(s.elapsedMs) || 0) / 1000)}s`)
       return
     }
     done = true
@@ -2010,13 +2033,16 @@ async function pollBuild() {
   if (!done) buildPoll = setInterval(() => { tick().catch(() => {}) }, 2000)
 }
 
-async function startBuild() {
+async function startBuild(backfill = false) {
   const btn = $('#buildbtn')
   if (btn && btn.disabled) return
-  if (!confirm('从最新 claim 重建星图？\n\n· 只写本机 <dataRoot>/starmap\n· 约 1–3 分钟，期间可继续看旧数据\n· 会重建全部人格')) return
-  setBuildUi(true, '正在启动…')
+  const ask = backfill
+    ? '先补齐缺失的 claim 向量，再重建星图？\n\n· 向量：联网嵌入，只补缺的（费用很低）\n· 只有在「缺向量（未画）」不为 0 时才需要点这个\n· 约 1–5 分钟，期间可继续看旧数据'
+    : '从最新 claim 重建星图？\n\n· 只写本机 <dataRoot>/starmap，不联网\n· 约 1–3 分钟，期间可继续看旧数据\n· 会重建全部人格'
+  if (!confirm(ask)) return
+  setBuildUi(true, backfill ? '正在启动（补向量）…' : '正在启动…')
   try {
-    const r = await fetch(`${BUILD_URL}?confirm=1`, { method: 'POST', cache: 'no-store' })
+    const r = await fetch(`${BUILD_URL}?confirm=1${backfill ? '&backfill=1' : ''}`, { method: 'POST', cache: 'no-store' })
     const j = await r.json().catch(() => ({}))
     if (r.status === 409) {
       setBuildUi(true, '已有一个构建在跑，接上进度…')
@@ -2031,6 +2057,7 @@ async function startBuild() {
 }
 
 { const bb = $('#buildbtn'); if (bb) { if (EMBED) bb.onclick = () => { startBuild() }; else bb.style.display = 'none' } }
+{ const bf = $('#backfillbtn'); if (bf) { if (EMBED) bf.onclick = () => { startBuild(true) }; else bf.style.display = 'none' } }
 
 async function syncPersonaButtons() {
   if (!EMBED) return
@@ -2056,7 +2083,8 @@ async function waitBuildDone(limitMs = 600000) {
     let s
     try { s = await fetchBuildStatus() } catch { return }
     if (!s.running) return
-    setBuildUi(true, `重建中… ${Math.round((Number(s.elapsedMs) || 0) / 1000)}s`)
+    const ph = s.phase === 'backfill' ? '补向量中' : '重建中'
+    setBuildUi(true, `${ph}… ${Math.round((Number(s.elapsedMs) || 0) / 1000)}s`)
     await new Promise((r) => setTimeout(r, 2000))
   }
 }

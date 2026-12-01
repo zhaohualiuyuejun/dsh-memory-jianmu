@@ -1,4 +1,4 @@
-# 镜台 · `dsh-memory-persona` v0.3.8
+# 镜台 · `dsh-memory-persona` v0.4.2
 
 > 建木 · 人格层。**人格卡与「注入设置」的唯一写者**；v2 起可选接管人格/记忆两段注入（`injectEnabled`，**默认关**；打开后接管，与 soul-md 同时开 = 双注入）。
 > 契约：`CONTRACT-v1.md`（本包唯一规格来源）。
@@ -68,7 +68,7 @@
 
 ---
 
-## 工具面（18 件，冻结）
+## 工具面（20 件；v1a 起冻结，后续只追加）
 
 | 工具 | 作用 |
 |---|---|
@@ -87,11 +87,30 @@
 | `jianmu_persona_expand` | **AI 生成人设（一句种子 → 整卡草稿；不保存）** |
 | `jianmu_persona_preview` | 注入预览（字符/token/截断原因；不触发注入） |
 | `jianmu_persona_settings` | 注入设置：不传 patch = 读有效值；传 patch = 写 `registry.settings`（需 generation + confirm） |
-| `jianmu_persona_memory_list` | 列建木记忆主题（不读正文） |
+| `jianmu_persona_memory_list` | 列建木记忆主题（不读正文）；传 `query` 变本地词法检索 |
 | `jianmu_persona_memory_read` | 读某 topic 正文（core 只能手工维护） |
+| `jianmu_persona_memory_find` | **语义检索主题**（描述向量索引；嵌入不可用自动降级词法） |
 | `jianmu_persona_memory_append` | 追加写 topic（先扫描红项；core 禁写） |
+| `jianmu_persona_claim_hard` | 硬认领：`persona_unassigned` → 已声明人格（预览/应用/回滚） |
 
 禁止：`recall/search/query` 工具名、注入钩子、写 soul-md、每轮调模型、自动保存 AI 结果。
+
+### 主题索引按需化（0.4.1，2026-11-26）
+
+索引不再每轮注入，改成「按话题自动预取 + 按需检索」，记忆段从 10,465 → 2,864 字：
+
+| 入口 | 什么时候用 | 成本 |
+|---|---|---|
+| 每轮预取 | 用户话术命中主题描述（cos ≥ `topicPrefetchMinScore`，默认 0.55） | 命中才附 ≤150 字，独立预算 |
+| `memory_find(query)` | 模糊印象 / 同义改写 | 一次查询嵌入，100–300ms |
+| `memory_list(query)` | 路径、专名、文件名 | 本地词法，零网络 |
+
+- `memoryIndexMode` 已修正为真正生效：`off` 不注索引 / `recall` 只注一行指路 / `all` 保留旧行为（可回滚）。
+- 主题向量索引：`<dataRoot>/persona/topic-index/<scope>.json`；只嵌 key+标题+摘要，**按内容 hash 增量**（改 1 个 topic 只嵌 1 条）。
+- 预取设置（`jianmu_persona_settings`）：`topicPrefetch / topicPrefetchMinScore / topicPrefetchTopN / topicPrefetchMaxChars / topicPrefetchWaitMs / topicIndexEnabled`。
+- 观测：`<dataRoot>/persona/_logs/topic-prefetch.jsonl`（只记元数据与 top key，不记正文）。
+- 建/刷索引：`node tools/build-topic-index.mjs <dataRoot> <memoryRoot> <scope> [--query "…"]`。
+- 回滚：`memoryIndexMode=all` 恢复全量索引；`topicPrefetch=false` 关预取。
 
 ### AI 生成（`jianmu_persona_expand`）
 
@@ -232,7 +251,7 @@ node tools/cli.mjs status --deep        # 生产只读排查
 
 ## 硬认领（0.3.6 起 · P4 #10）
 
-工具 `jianmu_persona_claim_hard`（工具面 18 → 19 件）：
+工具 `jianmu_persona_claim_hard`（0.3.6 加入；0.4.1 后工具面 20 件）：
 
 ```jsonc
 {

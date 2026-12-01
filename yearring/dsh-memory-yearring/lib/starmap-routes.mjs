@@ -95,6 +95,8 @@ function createBuildRunner({ getDataRoot, pluginRoot }) {
     ok: null,
     code: null,
     personas: [],
+    backfill: false,
+    phase: null, // 'backfill' | 'build'
     pid: null,
     tail: '',
   }
@@ -112,13 +114,14 @@ function createBuildRunner({ getDataRoot, pluginRoot }) {
       ok: state.ok,
       code: state.code,
       personas: state.personas.slice(),
+      backfill: Boolean(state.backfill),
+      phase: state.phase,
       pid: state.pid,
       tail: state.tail,
     }
   }
-  function start({ personas = [] } = {}) {
+  function start({ personas = [], backfill = false } = {}) {
     if (state.running) return { ok: false, code: 'BUILD_RUNNING', status: status() }
-    const script = join(pluginRoot, 'tools', 'starmap-build.mjs')
     const py = resolvePython()
     const env = {
       ...process.env,
@@ -135,33 +138,80 @@ function createBuildRunner({ getDataRoot, pluginRoot }) {
     state.ok = null
     state.code = null
     state.personas = personas.slice()
+    state.backfill = Boolean(backfill)
+    state.phase = null
     state.pid = null
     state.tail = ''
     append(`[starmap] python: ${py}\n`)
-    try {
-      child = spawn(process.execPath, [script, ...personas], { cwd: pluginRoot, env, windowsHide: true })
-    } catch (e) {
-      state.running = false
-      state.finishedAt = Date.now()
-      state.ok = false
-      state.code = 'SPAWN_FAILED'
-      append(`[starmap] 无法启动构建进程：${e?.message || e}\n`)
-      return { ok: false, code: 'SPAWN_FAILED', status: status() }
+
+    // 单阶段执行器：起进程 → 收日志 → 结束回调。
+    // 失败直接收尾（不再继续）；成功时可交给 onOk 进下一阶段（补向量 → 构建）。
+    function runStage({ args, label, failCode, onOk }) {
+      try {
+        child = spawn(process.execPath, args, { cwd: pluginRoot, env, windowsHide: true })
+      } catch (e) {
+        state.running = false
+        state.finishedAt = Date.now()
+        state.ok = false
+        state.code = 'SPAWN_FAILED'
+        append(`[starmap] 无法启动${label}进程：${e?.message || e}\n`)
+        return false
+      }
+      state.pid = child.pid || null
+      if (child.stdout) child.stdout.setEncoding('utf8')
+      if (child.stderr) child.stderr.setEncoding('utf8')
+      child.stdout?.on('data', append)
+      child.stderr?.on('data', append)
+      child.on('error', (e) => append(`[starmap] ${label}进程错误：${e?.message || e}\n`))
+      child.on('close', (code, signal) => {
+        child = null
+        const ok = !signal && code === 0
+        if (!ok) {
+          state.running = false
+          state.finishedAt = Date.now()
+          state.ok = false
+          state.code = signal ? `SIGNAL:${signal}` : (failCode || `EXIT:${code}`)
+          append(`\n[starmap] ${label}失败（${state.code}，用时 ${Math.round((state.finishedAt - state.startedAt) / 1000)}s）\n`)
+          return
+        }
+        if (onOk) {
+          append(`\n[starmap] ${label}完成，继续下一步…\n`)
+          onOk()
+          return
+        }
+        state.running = false
+        state.finishedAt = Date.now()
+        state.ok = true
+        state.code = 'OK'
+        append(`\n[starmap] 构建完成（用时 ${Math.round((state.finishedAt - state.startedAt) / 1000)}s）\n`)
+      })
+      return true
     }
-    state.pid = child.pid || null
-    if (child.stdout) child.stdout.setEncoding('utf8')
-    if (child.stderr) child.stderr.setEncoding('utf8')
-    child.stdout?.on('data', append)
-    child.stderr?.on('data', append)
-    child.on('error', (e) => append(`[starmap] 进程错误：${e?.message || e}\n`))
-    child.on('close', (code, signal) => {
-      state.running = false
-      state.finishedAt = Date.now()
-      state.code = signal ? `SIGNAL:${signal}` : (code === 0 ? 'OK' : `EXIT:${code}`)
-      state.ok = !signal && code === 0
-      append(`\n[starmap] 构建${state.ok ? '完成' : '失败'}（${state.code}，用时 ${Math.round((state.finishedAt - state.startedAt) / 1000)}s）\n`)
-      child = null
-    })
+
+    const runBuild = () => {
+      state.phase = 'build'
+      return runStage({
+        args: [join(pluginRoot, 'tools', 'starmap-build.mjs'), ...personas],
+        label: '构建',
+        failCode: 'BUILD_FAILED',
+      })
+    }
+
+    // 显式要求「补向量并重建」：先联网补缺的 claim 向量，再跑构建（默认重建仍 0 网络）
+    if (state.backfill) {
+      state.phase = 'backfill'
+      append('[starmap] 阶段 1/2：补齐缺失的 claim 向量（联网嵌入，只补缺的）…\n')
+      const started = runStage({
+        args: [join(pluginRoot, 'tools', 'starmap', 'backfill-claim-vec.mjs'), '--apply', ...personas],
+        label: '补向量',
+        failCode: 'BACKFILL_FAILED',
+        onOk: runBuild,
+      })
+      if (!started) return { ok: false, code: 'SPAWN_FAILED', status: status() }
+      return { ok: true, code: 'STARTED', status: status() }
+    }
+
+    if (!runBuild()) return { ok: false, code: 'SPAWN_FAILED', status: status() }
     return { ok: true, code: 'STARTED', status: status() }
   }
   return {
@@ -199,6 +249,22 @@ function hasConfirm(q, bodyText) {
   try {
     const p = new URLSearchParams(t)
     const v = p.get('confirm')
+    return v === '1' || v === 'true'
+  } catch { return false }
+}
+
+// backfill=1：构建前先补缺失的 claim 向量（会联网调嵌入服务，默认不启用）
+function hasBackfill(q, bodyText) {
+  const qv = String(q.backfill || '').trim().toLowerCase()
+  if (qv === '1' || qv === 'true') return true
+  const t = String(bodyText || '').trim()
+  if (!t) return false
+  try {
+    const j = JSON.parse(t)
+    if (j && typeof j === 'object') return j.backfill === 1 || j.backfill === '1' || j.backfill === true
+  } catch { /* 不是 JSON，继续当表单解析 */ }
+  try {
+    const v = new URLSearchParams(t).get('backfill')
     return v === '1' || v === 'true'
   } catch { return false }
 }
@@ -251,6 +317,8 @@ async function listPersonas(getDataRoot) {
       id: pid,
       displayName: names[pid] || pid,
       points: Number(stats?.points) || 0,
+      claims: Number(stats?.claims) || 0,
+      missingVectors: Number(stats?.missingVectors) || 0,
       k: Number(stats?.k) || 0,
       builtAt: stats?.builtAt || null,
       layout: existsSync(blade) ? 'blade' : (existsSync(base) ? 'bands' : 'missing'),
@@ -300,7 +368,7 @@ export function makeStarmapRoute({ getDataRoot, uiDir, pluginRoot, buildRunner }
           if (!pv.ok) {
             return sendJson(res, 400, { ok: false, code: 'BAD_PERSONA', error: { code: 'BAD_PERSONA', message: pv.reason } })
           }
-          const r = runner.start({ personas: pv.personas })
+          const r = runner.start({ personas: pv.personas, backfill: hasBackfill(q, bodyText) })
           if (r.code === 'BUILD_RUNNING') {
             return sendJson(res, 409, { ok: false, code: 'BUILD_RUNNING', error: { code: 'BUILD_RUNNING', message: '已有一个构建在跑' }, status: r.status })
           }
