@@ -2,7 +2,7 @@
 
 > 从原话里提炼**带原话锚点**的 claim，并拼成 topic 正文。
 > 不改原文、不改人格、不注入；**v0.2.0 起默认开启插件内自动消化**（有每日 token 安全阀，不需要任务看板/系统计划任务）。
-> 版本 `0.5.3` · 契约 `contractVersion = 1`。
+> 版本 `0.5.4` · 契约 `contractVersion = 1`。
 >
 > **检索成绩里本层的份额（别误读）**：2026-11-10 联合卷的 `+5.3pp`（E@5 73.7% → 79.0%）来自
 > **熏习 + 年轮**的跨层整理；`73.7%` 这个起点已经包含「寻枝 A2 摘要索引 + bge 重排」，
@@ -136,11 +136,18 @@ jianmu_year_due_run    { dryRun: true }           # 主动提醒·抽取：先�
 jianmu_year_due_run    { dryRun: false, confirm: true }                # 真跑（会调用模型）
 ```
 
-> **主动提醒（due）**：v1.1 新子域（2026-11-21 起；当前 **v0.5.3**）。数据在 `year/<personaId>/due/due.jsonl`（append-only，状态变更也不物理删）；`owner` 缺失整条拒收；日期由 `lib/due-date.mjs` 确定性解析（不让模型算）。工具名受年轮前缀约束，实际是 `jianmu_year_due_*`（设计稿写的 `jianmu_due_*` 过不了 `guards.checkToolName`）。**默认 dryRun；`jianmu_year_due_run` 默认取最近 200 条 claims（`order=oldest` 可回溯），重复抽取不会复活已处理项。** 注入层已实现（镜台 `jianmu:due` 第三段，`dueRecall` 默认关、默认只对 lab 工作区；到期窗口=昨天~明天）。
+> **主动提醒（due）**：v1.1 新子域（2026-11-21 起；当前 **v0.5.4**）。数据在 `year/<personaId>/due/due.jsonl`（append-only，状态变更也不物理删）；`owner` 缺失整条拒收；日期由 `lib/due-date.mjs` 确定性解析（不让模型算）。工具名受年轮前缀约束，实际是 `jianmu_year_due_*`（设计稿写的 `jianmu_due_*` 过不了 `guards.checkToolName`）。**默认 dryRun；`jianmu_year_due_run` 默认取最近 200 条 claims（`order=oldest` 可回溯），重复抽取不会复活已处理项。** 注入层已实现（镜台 `jianmu:due` 第三段，`dueRecall` 默认关、默认只对 lab 工作区；到期窗口=昨天~明天）。
 >
 > 0.5.2 修：`anchor.t` 是毫秒时间戳，旧解析器判 `bad-base` ⇒ 真实 claims 的 due 日期全部作废；UTC `Z` 串还会差一天。现按本机时区归一（带 `±hh:mm` 按文中日期）。
 >
 > 0.5.3（v1.1）：**自动抽取 + 游标 + snooze 复活 + 提醒面板**。`due_run` 改按游标 `(createdAt, claimId)` 只处理新 claims（成功才推进，失败不动；坏游标当不存在）；`autoDue` 开时每轮消化写完 claims 自动抽一次（默认关、6h 节流、独立日 token 预算、独立并发闸）；`snoozed` 项到期**真的复活**（旧版被 `status='open'` 过滤掉，属死代码）；claim 新增可选 `ws`（按锚点块推导，供交接卡按工作区隔离）；年轮「提醒」面板可列 open/overdue/done/snoozed 并手工改状态。
+>
+> **0.5.4（建木 1.1.1，2026-12-05）**：
+> - **抽取器读错字段**（真 bug，影响所有人格）：`readClaims()` 给的是磁盘原始形状（原话/时间在 `derivedFrom[]`），旧版只读 `claim.anchor` ⇒ 每条渲染成 `"[id] [speaker] "` 空文本，`extracted` 永远是 0。新增 `claimQuoteOf()` / `claimTimeOf()` 三形状兼容（`anchor` / 顶层 `quote,t` / `derivedFrom|anchors` 末条），渲染、逐字校验、日期基准、写回 `anchors.time` 全走它；`KIND_ALIASES` 收 `commitment→commit` 等模型同义词；`jianmu_year_run`（手动消化）也接上 autoDue 钩子。
+> - **到期当天硬提**：`dueCandidates` 默认置信度 0.6→**0.5**、冷却 12h→**6h**；`dueDate === 今天` 的项**豁免置信度与冷却**（状态/snooze 仍尊重），打 `hardToday: true` 置顶、且不被 `limit` 截掉。
+> - **承诺回执认账**（1.1.1 D6）：批内 assistant 的「我记下了/我记着/到时候提你」与某条用户 due claim **相隔 ≤10 分钟且共享 ≥1 个 2-gram** 时，把该 due 的 `owner` 升成 `assistant`（镜台渲染出「我答应过：」），记 `ownerSource='assistant_echo'`、`echoClaimId`、`counts.ownerUpgraded`；**配不上不升**（宁可少认账）。真机审计：现有 due 里可升级 0 条（真机「我记下了」几乎都是规则确认），机制就位、等真数据。
+> - **日期解析**：新增连字符写法 `12-05`、`12-06~08`、`11-29晚`；修**中文三字日**（`这个月二十六号` 原来被 `{1,2}` 挡掉 → 落「裸号」取「十六」→ 解析成下月 16 号）；「月份日」分支加当月天数校验，越界 **fail-closed 丢掉**（旧版会产出 `2027-02-30` 非法日期）。
+> - dev 95 的 X4/X8 定向：due 抽取命中 **16/18 = 88.9%**、日期准确率 86.8%；官方 due_day 答案键 **44/44** 无回归。自测 `date 40/40`、`due 15/15`、`due-extract 15/15`、`cursor 12/12`、`hardclaim 21/21`、`selftest 110/110`、`plugin-smoke 32/32`。
 
 `scope` 支持 `all` / `session:<id>` / `last:<n>d` / `since:<ms|ISO>` / `ws:<子串>`。
 默认增量：已处理过的块不会重复花钱；要重跑用 `force=true`。
