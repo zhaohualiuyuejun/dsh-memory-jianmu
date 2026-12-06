@@ -1,4 +1,4 @@
-# 镜台 · `dsh-memory-persona` v0.4.2
+# 镜台 · `dsh-memory-persona` v0.4.3
 
 > 建木 · 人格层。**人格卡与「注入设置」的唯一写者**；v2 起可选接管人格/记忆两段注入（`injectEnabled`，**默认关**；打开后接管，与 soul-md 同时开 = 双注入）。
 > 契约：`CONTRACT-v1.md`（本包唯一规格来源）。
